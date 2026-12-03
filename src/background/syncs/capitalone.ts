@@ -29,6 +29,7 @@ interface CapitalOneSyncDeps {
   providerRegistry: Record<ProviderId, ProviderDefinition>;
   stateStore: RuntimeStateStore;
   extensionNavigatingTabs: Set<number>;
+  capitalOneTravelRedirects: Map<number, (url: string) => boolean>;
   waitForGenericLoginAndExtract: (
     providerId: "capitalone",
     attemptId: string,
@@ -205,15 +206,17 @@ export function createCapitalOneSync(options: CapitalOneSyncDeps) {
     return readNumber(result.totalRewards) ?? readNumber(data.availablePoints);
   }
 
-  async function scrapeCapitalOneTravelCredits(tabId: number) {
+  async function scrapeCapitalOneTravelCredits(tabId: number, signal: AbortSignal) {
     // The annual credit balance lives in Capital One Travel, so we read it there.
     setCapitalOneProgress("Opening Capital One Travel credits...");
     await navigateAndWait(
       tabId,
       "https://travel.capitalone.com/travel-offers/#offers",
       options.extensionNavigatingTabs,
+      signal,
     );
     await new Promise((resolve) => setTimeout(resolve, 5000));
+    signal.throwIfAborted();
 
     setCapitalOneProgress("Finding Capital One travel credit activity...");
     const clickResults = await chrome.scripting.executeScript({
@@ -238,6 +241,7 @@ export function createCapitalOneSync(options: CapitalOneSyncDeps) {
     }
 
     await new Promise((resolve) => setTimeout(resolve, 3000));
+    signal.throwIfAborted();
 
     setCapitalOneProgress("Reading Capital One travel credit balance...");
     const scrapeResults = await chrome.scripting.executeScript({
@@ -457,17 +461,41 @@ export function createCapitalOneSync(options: CapitalOneSyncDeps) {
         throw new Error("Could not read your Capital One rewards balance. Open the rewards page, complete any security verification, then retry syncing.");
       }
 
-      let travelCredit: TravelCreditData | null = null;
-      try {
-        travelCredit = await scrapeCapitalOneTravelCredits(tabId);
-      } catch (error) {
-        console.warn(
-          "[NextCard SW] CapitalOne: failed to scrape travel credits:",
-          error,
-        );
+      const travelAbort = new AbortController();
+      const cancellation = options.stateStore.createRunCancelSignal("capitalone", attemptId);
+      let finishBusinessRedirect = () => {};
+      const businessRedirect = new Promise<null>((resolve) => {
+        finishBusinessRedirect = () => resolve(null);
+      });
+      function handleBusinessRedirect(url: string) {
+        if (!options.stateStore.isRunActive("capitalone", attemptId)) return false;
+        if (new URL(url).origin !== "https://businesstravel.capitalone.com") return false;
+        finishBusinessRedirect();
+        travelAbort.abort();
+        return true;
       }
-
-      await capitalOneFinalize(attemptId, summaryResult, travelCredit);
+      options.capitalOneTravelRedirects.set(tabId, handleBusinessRedirect);
+      try {
+        // Business Travel is a terminal result for the optional credit lookup.
+        // The rewards balance was already read and can still be saved.
+        const travelCredit = await Promise.race([
+          scrapeCapitalOneTravelCredits(tabId, travelAbort.signal).catch((error) => {
+            if (!travelAbort.signal.aborted) {
+              console.warn("[NextCard SW] CapitalOne: failed to scrape travel credits:", error);
+            }
+            return null;
+          }),
+          businessRedirect,
+          cancellation.promise,
+        ]);
+        await capitalOneFinalize(attemptId, summaryResult, travelCredit);
+      } finally {
+        cancellation.cancel();
+        if (options.capitalOneTravelRedirects.get(tabId) === handleBusinessRedirect) {
+          options.capitalOneTravelRedirects.delete(tabId);
+        }
+        travelAbort.abort();
+      }
     } catch (error) {
       if (options.stateStore.wasRunCancelled("capitalone", attemptId, error)) {
         return;

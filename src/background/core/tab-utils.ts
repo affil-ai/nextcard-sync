@@ -131,16 +131,20 @@ export function createExtensionNavigationState() {
 
 export function registerNavigationGuard(options: {
   extensionNavigatingTabs: Set<number>;
+  capitalOneTravelRedirects?: ReadonlyMap<number, (url: string) => boolean>;
   providerRegistry: Record<ProviderId, ProviderDefinition>;
   stateStore: RuntimeStateStore;
   cancelRun: (providerId: ProviderId, error?: string | null) => Promise<void>;
 }) {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (!changeInfo.url && changeInfo.status !== "complete") return;
-    if (options.extensionNavigatingTabs.has(tabId)) return;
-
     const url = changeInfo.url ?? tab.url ?? "";
     if (!url || url.startsWith("about:") || url.startsWith("chrome")) return;
+    const capitalOneTravelRedirect = options.capitalOneTravelRedirects?.get(tabId);
+    // Keep checking destinations during this lookup. Only its explicit
+    // Business Travel redirect is exempt from the provider's normal rules.
+    if (capitalOneTravelRedirect?.(url)) return;
+    if (!capitalOneTravelRedirect && options.extensionNavigatingTabs.has(tabId)) return;
 
     for (const providerId of Object.keys(options.providerRegistry) as ProviderId[]) {
       const run = options.stateStore.getRun(providerId);
@@ -210,38 +214,59 @@ export function navigateAndWait(
   tabId: number,
   url: string,
   extensionNavigatingTabs: Set<number>,
+  signal?: AbortSignal,
 ) {
   extensionNavigatingTabs.add(tabId);
-  chrome.tabs.update(tabId, { url });
   return new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      cleanup();
-      reject(new Error(`Timed out loading ${url}`));
-    }, 30000);
+    const timeout = setTimeout(() => fail(new Error(`Timed out loading ${url}`)), 30000);
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    let finished = false;
 
     function onUpdated(updatedTabId: number, changeInfo: chrome.tabs.TabChangeInfo) {
-      if (updatedTabId === tabId && changeInfo.status === "complete") {
-        cleanup();
-        setTimeout(resolve, 3000);
+      if (updatedTabId === tabId && changeInfo.status === "complete" && settleTimer === undefined) {
+        clearTimeout(timeout);
+        extensionNavigatingTabs.delete(tabId);
+        settleTimer = setTimeout(() => {
+          cleanup();
+          resolve();
+        }, 3000);
       }
     }
 
     function onRemoved(removedTabId: number) {
       if (removedTabId === tabId) {
-        cleanup();
-        reject(new Error("Tab was closed"));
+        fail(new Error("Tab was closed"));
       }
     }
 
     function cleanup() {
+      finished = true;
       clearTimeout(timeout);
-      extensionNavigatingTabs.delete(tabId);
+      clearTimeout(settleTimer);
+      if (settleTimer === undefined) extensionNavigatingTabs.delete(tabId);
       chrome.tabs.onUpdated.removeListener(onUpdated);
       chrome.tabs.onRemoved.removeListener(onRemoved);
+      signal?.removeEventListener("abort", onAbort);
+    }
+
+    function fail(error: unknown) {
+      if (finished) return;
+      cleanup();
+      reject(error);
+    }
+
+    function onAbort() {
+      fail(signal?.reason ?? new Error("Navigation cancelled"));
     }
 
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void Promise.resolve(chrome.tabs.update(tabId, { url })).catch(fail);
   });
 }
 

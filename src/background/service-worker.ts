@@ -103,6 +103,7 @@ const offerCoordinator = createOfferOperationCoordinator(
   () => bofaOffers?.isBusy() ?? false,
 );
 const extensionNavigatingTabs = createExtensionNavigationState();
+const capitalOneTravelRedirects = new Map<number, (url: string) => boolean>();
 
 const rewardsCache = createRewardsSummaryCache({ storage: chrome.storage.local, getAuthGeneration });
 
@@ -1117,6 +1118,7 @@ const syncHandlers = {
     providerRegistry,
     stateStore,
     extensionNavigatingTabs,
+    capitalOneTravelRedirects,
     waitForGenericLoginAndExtract: genericHandlers.waitForGenericLoginAndExtract,
     isProviderAttemptMessage,
     pushToNextCard: pushScrapedData,
@@ -1272,6 +1274,7 @@ chrome.action.onClicked.addListener((tab) => {
 
 registerNavigationGuard({
   extensionNavigatingTabs,
+  capitalOneTravelRedirects,
   providerRegistry,
   stateStore,
   cancelRun,

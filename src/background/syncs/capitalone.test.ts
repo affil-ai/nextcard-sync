@@ -112,6 +112,7 @@ describe("Capital One sign-in and cancellation", () => {
           }
         },
       },
+      scripting: { executeScript: vi.fn(async () => []) },
     });
   });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -120,7 +121,8 @@ describe("Capital One sign-in and cancellation", () => {
     const pushToNextCard = vi.fn(async () => ({ ok: true }));
     const options = {
       openSyncTab: createProviderSyncTabOpener({ providerRegistry, stateStore, getReservedTabIds: async () => [] }),
-      stateStore, providerRegistry, extensionNavigatingTabs: new Set<number>(), pushToNextCard,
+      stateStore, providerRegistry, extensionNavigatingTabs: new Set<number>(),
+      capitalOneTravelRedirects: new Map<number, (url: string) => boolean>(), pushToNextCard,
       isProviderAttemptMessage: (message: Record<string, unknown>, provider: string, attemptId: string, type?: string) =>
         message.provider === provider && message.attemptId === attemptId && (!type || message.type === type),
     };
@@ -168,6 +170,82 @@ describe("Capital One sign-in and cancellation", () => {
     expect(messages.size).toBe(0);
     expect(updates.size).toBe(0);
   });
+
+  async function startTravelCheck() {
+    const stateStore = createRuntimeStateStore();
+    const pushToNextCard = vi.fn(async () => ({ ok: true }));
+    const extensionNavigatingTabs = new Set<number>();
+    const capitalOneTravelRedirects = new Map<number, (url: string) => boolean>();
+    const cancelRun = tabUtils.createSyncRunCanceller(stateStore);
+    tabUtils.registerNavigationGuard({
+      providerRegistry, stateStore, extensionNavigatingTabs, capitalOneTravelRedirects, cancelRun,
+    });
+    navigate.mockResolvedValue(tab);
+    const sync = createCapitalOneSync({
+      openSyncTab: async (_providerId, attemptId) => {
+        stateStore.recordRunTab("capitalone", attemptId, 42, { owned: false });
+        return 42;
+      },
+      stateStore, providerRegistry, extensionNavigatingTabs, capitalOneTravelRedirects,
+      waitForGenericLoginAndExtract: async () => ({ totalRewards: 125000, rewardsLabel: "Miles" }),
+      isProviderAttemptMessage: () => false,
+      pushToNextCard,
+    })();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(navigate).toHaveBeenCalledWith(42, {
+      url: "https://travel.capitalone.com/travel-offers/#offers",
+    });
+    return { sync, stateStore, pushToNextCard, cancelRun, extensionNavigatingTabs };
+  }
+
+  it.each([false, true])("saves miles when Business Travel redirects after initial load: %s", async (lateRedirect) => {
+    const { sync, stateStore, pushToNextCard, extensionNavigatingTabs } = await startTravelCheck();
+    if (lateRedirect) {
+      for (const listener of [...updates]) {
+        listener(42, { status: "complete" }, { ...tab, url: "https://travel.capitalone.com/travel-offers/" });
+      }
+      await vi.advanceTimersByTimeAsync(3000);
+    }
+
+    const url = "https://businesstravel.capitalone.com/";
+    for (const listener of [...updates]) listener(42, { url }, { ...tab, url });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pushToNextCard).toHaveBeenCalledTimes(1);
+    expect(pushToNextCard).toHaveBeenCalledWith("capitalone", expect.objectContaining({
+      availablePoints: 125000, rewardsLabel: "Miles", benefits: [],
+    }));
+    await sync;
+    await vi.runAllTimersAsync();
+    expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+    expect(stateStore.getRun("capitalone")).toBeNull();
+    expect(stateStore.states.capitalone.progressMessage).toBeNull();
+    expect(extensionNavigatingTabs.size).toBe(0);
+    expect(updates.size).toBe(1); // Only the permanent navigation guard remains.
+  });
+
+  it.each(["stop", "unrelated navigation before load", "unrelated navigation after load"])("does not save after %s during the credit lookup", async (reason) => {
+    const { sync, stateStore, pushToNextCard, cancelRun, extensionNavigatingTabs } = await startTravelCheck();
+    if (reason === "stop") {
+      await cancelRun("capitalone");
+    } else {
+      if (reason === "unrelated navigation after load") {
+        for (const listener of [...updates]) {
+          listener(42, { status: "complete" }, { ...tab, url: "https://travel.capitalone.com/travel-offers/" });
+        }
+      }
+      const url = "https://example.com/";
+      for (const listener of [...updates]) listener(42, { url }, { ...tab, url });
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stateStore.getRun("capitalone")).toBeNull();
+    await sync;
+    await vi.runAllTimersAsync();
+    expect(stateStore.states.capitalone.status).toBe("cancelled");
+    expect(pushToNextCard).not.toHaveBeenCalled();
+    expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+    expect(extensionNavigatingTabs.size).toBe(0);
+    expect(updates.size).toBe(1);
+  });
 });
 
 
@@ -204,6 +282,7 @@ describe("Capital One balance recovery", () => {
     const sync = createCapitalOneSync({
       openSyncTab: async () => 42, providerRegistry, stateStore,
       extensionNavigatingTabs: new Set<number>(),
+      capitalOneTravelRedirects: new Map(),
       waitForGenericLoginAndExtract: async () => ({
         cards: [{ name: "Test card", lastDigits: "1234" }],
         totalRewards: null, data: { availablePoints: null },

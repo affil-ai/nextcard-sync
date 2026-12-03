@@ -1948,8 +1948,24 @@ export function createMessageRouter(options: {
           && Array.isArray(message.detectedOffers)
           && message.detectedOffers.length > 0
         ) {
-          void saveDetectedForRun("citi", message.runId, message)
-            .then((saveStatus) => sendResponse({ ok: saveStatus !== "failed", saveStatus }));
+          const runId = message.runId;
+          void saveDetectedForRun("citi", runId, message).then(async (saveStatus) => {
+            const reviews = readReviewOffers(message.reviewOffers);
+            const run = reviews ? await options.offerOperations.getRun("citi", runId) : null;
+            if (run && typeof message.accountId === "string") {
+              const accountId = message.accountId;
+              const byId = new Map(reviews?.map(offer => [offer.id, offer]));
+              await options.offerOperations.patch(runId, {
+                cards: run.cards.map(card => card.key === accountId.slice(0, 160)
+                  ? { ...card, offers: card.offers?.map(offer => {
+                    const updated = byId.get(offer.id);
+                    return updated ? { ...offer, details: updated.details ?? offer.details, terms: updated.terms ?? offer.terms } : offer;
+                  }) }
+                  : card),
+              });
+            }
+            sendResponse({ ok: saveStatus !== "failed", saveStatus });
+          });
           return true;
         }
         if (Array.isArray(message.detectedOffers) && message.detectedOffers.length > 0) {

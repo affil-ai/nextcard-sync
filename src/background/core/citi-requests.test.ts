@@ -105,3 +105,27 @@ it.each(["chase", "amex", "capitalone", "citi"])("shows the %s offer banner and 
   expect((await store.getSnapshot()).history[provider]?.phase).toBe("cancelled");
   expect(cancelRun).not.toHaveBeenCalled();
 });
+
+it("updates only existing Citi review copy when background detail sync finishes", async () => {
+  const { router, store } = setup();
+  const started = await store.start("citi");
+  if (!started.ok) throw new Error("Could not start fixture");
+  const runId = started.state.runId;
+  const offer = { id: "offer", name: "Merchant", value: "10% back", details: null, terms: null };
+  const cards = ["one", "two"].map(key => ({ key, name: key, lastDigits: null, availableCount: 1, countStatus: "complete" as const, offers: [offer] }));
+  await store.patch(runId, { phase: "checking", ownedTabId: 42 });
+  await store.markReady(runId, cards);
+  const result = await new Promise(resolve => router({
+    type: "CITI_OFFERS_DETECTED", runId, accountId: "one",
+    detectedOffers: [{ issuerOfferId: "offer", termsText: "Verified terms" }],
+    reviewOffers: [
+      { ...offer, name: "Must not replace merchant", value: "Must not replace reward", details: "Description", terms: "Verified terms" },
+      { ...offer, id: "unlisted", terms: "Must not add an offer" },
+    ],
+  }, { tab }, resolve));
+  expect(result).toMatchObject({ ok: true });
+  const run = await store.getRun("citi", runId);
+  expect(run?.phase).toBe("ready_to_add");
+  expect(run?.cards[0].offers).toEqual([{ ...offer, details: "Description", terms: "Verified terms" }]);
+  expect(run?.cards[1].offers).toEqual([offer]);
+});

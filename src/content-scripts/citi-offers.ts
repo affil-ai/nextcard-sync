@@ -1,4 +1,5 @@
 import { readOfferSelection, selectEligibleOffers } from "../lib/offer-selection";
+import { readOfferContent } from "../lib/offer-content";
 /**
  * Citi Offers — discover cards and enroll all eligible merchant offers.
  *
@@ -26,6 +27,9 @@ interface CitiOffer {
   offerEndDate: string | null;
   redemptionType: string | null;
   merchantImageUrl: string | null;
+  detailsText?: string;
+  termsText?: string;
+  merchantUrl?: string;
 }
 
 // ── Helpers ────────────────────────────────────────────────
@@ -146,6 +150,134 @@ async function listOffers(accountId: string): Promise<CitiOffer[]> {
   return offers;
 }
 
+// Citi's listing omits restrictions. Fetch offerDetails separately, keeping
+// failed enrichment optional and scoped to the card that supplied the offer.
+type CitiOfferContent = Pick<CitiOffer, "detailsText" | "termsText" | "merchantUrl">;
+const offerContentCache = new Map<string, { capturedAt: number; content: CitiOfferContent }>();
+const pendingOfferContent = new Map<string, Promise<CitiOfferContent | null>>();
+let activeDetailRequests = 0;
+const detailRequestWaiters: Array<() => void> = [];
+
+async function withDetailRequestSlot(read: () => Promise<CitiOfferContent | null>, isActive: () => boolean) {
+  if (activeDetailRequests >= 3) await new Promise<void>(resolve => detailRequestWaiters.push(resolve));
+  else activeDetailRequests++;
+  try {
+    return isActive() ? await read() : null;
+  } finally {
+    const next = detailRequestWaiters.shift();
+    if (next) next();
+    else activeDetailRequests--;
+  }
+}
+
+async function readOfferDetails(accountId: string, offerId: string): Promise<CitiOfferContent | null> {
+  const response = await citiFetch(
+    "https://online.citi.com/gcgapi/prod/public/v1/digital/customers/creditCards/geolocation/merchantOffers/offerDetails",
+    "POST",
+    JSON.stringify({ accountId, offerId }),
+  );
+  const details = readCitiResponse(response).MerchantOfferDetails;
+  if (!isRecord(details) || details.offerId !== offerId || !Array.isArray(details.merchantOfferText)) return null;
+  const texts = details.merchantOfferText.filter(isRecord);
+  const text = texts.find(text => text.languagePreference === "ENGLISH")
+    ?? texts.find(text => text.languagePreference == null);
+  if (!text) return null;
+  const description = [readOfferContent(text.offerDescription), readOfferContent(text.offerLongDescription)]
+    .filter((value): value is string => value !== undefined);
+  const detailsText = [...new Set(description)].join("\n\n") || undefined;
+  const termsText = readOfferContent(text.termsAndConditionsText);
+  let merchantUrl: string | undefined;
+  if (typeof details.websiteUrl === "string") {
+    try {
+      const url = new URL(details.websiteUrl);
+      if (url.protocol === "https:" || url.protocol === "http:") merchantUrl = url.href;
+    } catch { /* An invalid merchant URL must not discard valid offer text. */ }
+  }
+  return { detailsText, termsText, merchantUrl };
+}
+
+async function enrichOfferContent(
+  entries: Array<{ card: CitiCard; offers: CitiOffer[] }>,
+  isActive: () => boolean,
+) {
+  const queue = entries.flatMap(({ card, offers }) => offers.map(offer => ({ accountId: card.accountId, offer })));
+  const unavailableAccounts = new Set<string>();
+  let next = 0;
+  await Promise.all(Array.from({ length: 3 }, async () => {
+    while (next < queue.length && isActive()) {
+      const { accountId, offer } = queue[next++];
+      const key = JSON.stringify([accountId, offer.offerId, offer.offerTitle, offer.offerEndDate]);
+      const cached = offerContentCache.get(key);
+      let content = cached && Date.now() - cached.capturedAt < 5 * 60_000 ? cached.content : null;
+      if (!content) {
+        if (unavailableAccounts.has(accountId)) continue;
+        let pending = pendingOfferContent.get(key);
+        if (!pending) {
+          pending = withDetailRequestSlot(() => readOfferDetails(accountId, offer.offerId), isActive).catch((error: unknown) => {
+            // Do not issue hundreds more detail reads after an expired session,
+            // rate limit, or issuer outage. The listing remains usable.
+            if (error instanceof CitiReadError) unavailableAccounts.add(accountId);
+            return null;
+          });
+          pendingOfferContent.set(key, pending);
+        }
+        content = await pending;
+        pendingOfferContent.delete(key);
+        // Failed reads and descriptions without terms remain retryable.
+        if (content?.termsText) offerContentCache.set(key, { capturedAt: Date.now(), content });
+      }
+      if (content && isActive()) Object.assign(offer, content);
+    }
+  }));
+}
+
+function toSyncOffer(offer: CitiOffer) {
+  const amountMatch = offer.offerTitle?.match(/(\$?\d+(?:\.\d+)?)\s*%?\s*Back/i);
+  const rewardType = offer.offerDiscountType === "PERCENTAGE" || offer.offerTitle?.includes("%")
+    ? "percentage" : offer.offerDiscountType === "ABSOLUTE" ? "flat_cash" : null;
+  const redemptionChannel = offer.redemptionType === "Online" ? "online"
+    : offer.redemptionType === "Online_instore" ? "both" : offer.redemptionType ? "in_store" : null;
+  return {
+    issuerOfferId: offer.offerId,
+    merchantName: offer.name,
+    offerValue: offer.offerTitle,
+    detailsText: offer.detailsText,
+    termsText: offer.termsText,
+    category: offer.merchantCategory,
+    expirationDate: offer.offerEndDate,
+    rewardType,
+    rewardAmount: amountMatch ? parseFloat(amountMatch[1].replace("$", "")) : null,
+    rewardCurrency: "cash",
+    maxReward: null,
+    minSpend: null,
+    merchantUrl: offer.merchantUrl ?? (offer.name.includes(".") ? offer.name : null),
+    merchantLogoUrl: offer.merchantImageUrl,
+    redemptionChannel,
+  };
+}
+
+function publishDetectedOffers(entries: Array<{ card: CitiCard; offers: CitiOffer[] }>, runId: string | null, detailsUpdated = false) {
+  for (const { card, offers } of entries) {
+    if (!offers.length) continue;
+    chrome.runtime.sendMessage({
+      type: "CITI_OFFERS_DETECTED", runId, accountId: card.accountId,
+      cardName: card.name, cardLastDigits: card.lastDigits,
+      detectedOffers: offers.map(toSyncOffer),
+      ...(detailsUpdated ? { reviewOffers: offers.filter(offer => !offer.enrolled).map(offer => ({
+        id: offer.offerId, name: offer.name, value: offer.offerTitle,
+        details: offer.detailsText ?? null, terms: offer.termsText ?? null,
+      })) } : {}),
+    }).catch(() => {});
+  }
+}
+
+function enrichAndPublish(entries: Array<{ card: CitiCard; offers: CitiOffer[] }>, runId: string | null) {
+  const isActive = () => activeOfferRunId === runId && !cancelled;
+  void enrichOfferContent(entries, isActive).then(() => {
+    if (isActive()) publishDetectedOffers(entries, runId, true);
+  }).catch(() => {});
+}
+
 // ── Enrollment ─────────────────────────────────────────────
 
 let cancelled = false;
@@ -188,6 +320,7 @@ async function runEnrollment(
   selection: Record<string, string[]> | null,
 ) {
   cancelled = false;
+  const runId = activeOfferRunId;
   useFallbackUrl = false;
   sendProgress({ status: "fetching" });
 
@@ -204,12 +337,21 @@ async function runEnrollment(
     offersByCard.push({ card, offers: selectedOffers });
     if (offersRemaining != null) offersRemaining -= selectedOffers.length;
   }
+  // Reuse completed discovery reads, but never hold activation behind optional terms.
+  for (const { card, offers } of offersByCard) {
+    for (const offer of offers) {
+      const key = JSON.stringify([card.accountId, offer.offerId, offer.offerTitle, offer.offerEndDate]);
+      const cached = offerContentCache.get(key);
+      if (cached && Date.now() - cached.capturedAt < 5 * 60_000) Object.assign(offer, cached.content);
+    }
+  }
+  if (activeOfferRunId !== runId) return;
   const total = offersByCard.reduce((sum, entry) => sum + entry.offers.length, 0);
 
   if (total === 0) {
     chrome.runtime.sendMessage({
       type: "CITI_OFFERS_COMPLETE",
-      runId: activeOfferRunId,
+      runId,
       added: 0,
       failed: 0,
       total: 0,
@@ -226,9 +368,11 @@ async function runEnrollment(
   for (const entry of offersByCard) {
     const enrolledOffers: CitiOffer[] = [];
     for (const offer of entry.offers) {
+      if (activeOfferRunId !== runId) return;
       if (cancelled) break;
 
       const ok = await enrollOffer(offer.offerId, entry.card.accountId);
+      if (activeOfferRunId !== runId) return;
       if (ok) { added++; enrolledOffers.push(offer); }
       else failed++;
 
@@ -240,7 +384,7 @@ async function runEnrollment(
 
   chrome.runtime.sendMessage({
     type: "CITI_OFFERS_COMPLETE",
-    runId: activeOfferRunId,
+    runId,
     added,
     failed,
     total,
@@ -249,32 +393,10 @@ async function runEnrollment(
       accountId: card.accountId,
       cardName: card.name,
       cardLastDigits: card.lastDigits,
-      enrolledOffers: offers.map((offer) => {
-        const amountMatch = offer.offerTitle?.match(/(\$?\d+(?:\.\d+)?)\s*%?\s*Back/i);
-        const rawAmount = amountMatch ? parseFloat(amountMatch[1].replace("$", "")) : null;
-        const isPercentage = offer.offerDiscountType === "PERCENTAGE"
-          || (offer.offerTitle?.includes("%") ?? false);
-        return {
-          issuerOfferId: offer.offerId,
-          merchantName: offer.name,
-          offerValue: offer.offerTitle,
-          category: offer.merchantCategory,
-          expirationDate: offer.offerEndDate,
-          rewardType: isPercentage ? "percentage" as const : offer.offerDiscountType === "ABSOLUTE" ? "flat_cash" as const : null,
-          rewardAmount: rawAmount,
-          rewardCurrency: "cash",
-          maxReward: null,
-          minSpend: null,
-          merchantUrl: offer.name?.includes(".") ? offer.name : null,
-          merchantLogoUrl: offer.merchantImageUrl,
-          redemptionChannel: offer.redemptionType === "Online" ? "online" as const
-            : offer.redemptionType === "Online_instore" ? "both" as const
-            : offer.redemptionType ? "in_store" as const
-            : null,
-        };
-      }),
+      enrolledOffers: offers.map(toSyncOffer),
     })),
   }).catch(() => {});
+  enrichAndPublish(enrolledByCard, runId);
 }
 
 // ── Message listener ───────────────────────────────────────
@@ -282,6 +404,8 @@ async function runEnrollment(
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "CITI_OFFERS_DISCOVER") {
     activeOfferRunId = typeof message.runId === "string" ? message.runId : activeOfferRunId;
+    const runId = activeOfferRunId;
+    cancelled = false;
     (async () => {
       const cards = await discoverCards();
       if (cards.length === 0) {
@@ -295,41 +419,22 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const first = probes[0];
         throw first.status === "rejected" ? first.reason : new CitiReadError("request_failed");
       }
+      const entries = cards.flatMap((card, index) => {
+        const probe = probes[index];
+        return probe.status === "fulfilled" ? [{ card, offers: probe.value }] : [];
+      });
+      if (activeOfferRunId !== runId || cancelled) {
+        sendResponse({ type: "CITI_OFFERS_READY", cards: [], offerCounts: {}, error: "stale_offer_operation" });
+        return;
+      }
       const offerCounts: Record<string, number> = {};
       for (let i = 0; i < cards.length; i++) {
         const probe = probes[i];
         if (probe.status === "rejected") continue;
         const offers = probe.value;
         offerCounts[cards[i].accountId] = offers.filter((o) => !o.enrolled).length;
-
-        if (offers.length > 0) {
-          chrome.runtime.sendMessage({
-            type: "CITI_OFFERS_DETECTED",
-            runId: activeOfferRunId,
-            accountId: cards[i].accountId,
-            cardName: cards[i].name,
-            cardLastDigits: cards[i].lastDigits,
-            detectedOffers: offers.map((o) => ({
-              issuerOfferId: o.offerId,
-              merchantName: o.name,
-              offerValue: o.offerTitle,
-              category: o.merchantCategory,
-              expirationDate: o.offerEndDate,
-              rewardType: (o.offerDiscountType === "PERCENTAGE" || o.offerTitle?.includes("%")) ? "percentage" as const : o.offerDiscountType === "ABSOLUTE" ? "flat_cash" as const : null,
-              rewardAmount: (() => { const m = o.offerTitle?.match(/(\$?\d+(?:\.\d+)?)\s*%?\s*Back/i); return m ? parseFloat(m[1].replace("$", "")) : null; })(),
-              rewardCurrency: "cash" as string | null,
-              maxReward: null as number | null,
-              minSpend: null as number | null,
-              merchantUrl: o.name?.includes(".") ? o.name : null,
-              merchantLogoUrl: o.merchantImageUrl,
-              redemptionChannel: o.redemptionType === "Online" ? "online" as const
-                : o.redemptionType === "Online_instore" ? "both" as const
-                : o.redemptionType ? "in_store" as const
-                : null,
-            })),
-          }).catch(() => {});
-        }
       }
+      publishDetectedOffers(entries, runId);
       sendResponse({
         type: "CITI_OFFERS_READY",
         // Start the review on a card that was checked successfully. Failed cards
@@ -342,12 +447,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           const probe = probes[index];
           return probe.status === "rejected" ? [] : [[card.accountId,
             probe.value.filter((offer) => !offer.enrolled).map((offer) => ({
-              id: offer.offerId, name: offer.name, value: offer.offerTitle, details: null, terms: null,
+              id: offer.offerId, name: offer.name, value: offer.offerTitle, details: offer.detailsText ?? null, terms: offer.termsText ?? null,
             })),
           ]];
         })),
         error: undefined,
       });
+      // Return cards/counts immediately. Detail reads update the catalog and
+      // existing review entries later, without holding the card picker open.
+      enrichAndPublish(entries, runId);
     })().catch((error: unknown) => sendResponse({
       type: "CITI_OFFERS_READY", cards: [], offerCounts: {},
       error: error instanceof CitiReadError ? error.code : "request_failed",
