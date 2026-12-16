@@ -127,14 +127,35 @@ async function discoverCards(): Promise<ChaseCard[]> {
 
 // ── Offer Listing ──────────────────────────────────────────
 
+const CUSTOMER_OFFERS_PATH = "ccb/marketing/offer-management/digital-customer-targeted-offers/v3/customer-offers?offer-count=&offerStatusNameList=NEW,ACTIVATED,SERVED&source-application-system-name=CHASE_WEB&source-request-component-name=OFFERS_HUB_CAROUSELS&is-include-summary=true";
+
+// Chase's offers hub reads offers through its marketing gateway. Offer reads through the older
+// profile gateway started failing on Dec 11 2026, so that gateway is only a fallback.
+const CUSTOMER_OFFERS_GATEWAYS = ["svc/gw/mkt/secure/gateway", "svc/wr/profile/secure/gateway"] as const;
+
+/** Returns the first successful gateway response, or the primary gateway's failure. */
+async function fetchCustomerOffers(host: string, headers: Record<string, string>): Promise<Response> {
+  let primaryFailure: Response | null = null;
+  for (const gateway of CUSTOMER_OFFERS_GATEWAYS) {
+    const resp = await fetch(`https://${host}.chase.com/${gateway}/${CUSTOMER_OFFERS_PATH}`, {
+      method: "GET",
+      headers: { ...headers, "x-jpmc-client-request-id": crypto.randomUUID() },
+      credentials: "include",
+    }).catch(() => null);
+    if (resp?.ok) return resp;
+    console.warn("[NextCard Chase Offers] offer read failed", { gateway, status: resp?.status ?? "network_error" });
+    primaryFailure ??= resp;
+  }
+  if (primaryFailure) return primaryFailure;
+  throw new ChaseReadError("request_failed");
+}
+
 async function listOffers(cardIds: string[], primaryCardId: string): Promise<ChaseOffer[]> {
   const host = getHostname();
   const epi = getEnterprisePartyId();
   if (!epi) {
     throw new ChaseReadError("session_expired");
   }
-
-  const url = `https://${host}.chase.com/svc/wr/profile/secure/gateway/ccb/marketing/offer-management/digital-customer-targeted-offers/v3/customer-offers?offer-count=&offerStatusNameList=NEW,ACTIVATED,SERVED&source-application-system-name=CHASE_WEB&source-request-component-name=OFFERS_HUB_CAROUSELS&is-include-summary=true`;
 
   const pathParams = {
     enterprisePartyIdentifier: epi,
@@ -143,17 +164,13 @@ async function listOffers(cardIds: string[], primaryCardId: string): Promise<Cha
   };
 
   try {
-    const resp = await fetch(url, {
-      method: "GET",
-      headers: {
-        Accept: "application/json, text/plain, */*",
-        "path-params": JSON.stringify(pathParams),
-        "channel-identifier": "C30",
-        "channel-type": "WEB",
-        "x-jpmc-channel": "id=C30",
-        "x-jpmc-csrf-token": "NONE",
-      },
-      credentials: "include",
+    const resp = await fetchCustomerOffers(host, {
+      Accept: "application/json, text/plain, */*",
+      "path-params": JSON.stringify(pathParams),
+      "channel-identifier": "C30",
+      "channel-type": "WEB",
+      "x-jpmc-channel": "id=C30",
+      "x-jpmc-csrf-token": "NONE",
     });
 
     const data = await readChaseResponse(resp);

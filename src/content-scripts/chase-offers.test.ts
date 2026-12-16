@@ -30,8 +30,21 @@ describe("Chase discovery and activation boundary", () => {
   it("reports a valid empty listing as zero, but not an HTTP failure", async () => {
     fetchMock.mockResolvedValueOnce(response(accounts)).mockResolvedValueOnce(response({ customerOffers: [{ offers: [] }] }));
     expect(await discover()).toMatchObject({ offerCounts: { one: 0 }, offersByCard: { one: [] } });
-    fetchMock.mockResolvedValueOnce(response(accounts)).mockResolvedValueOnce(response({}, 500));
+    fetchMock.mockResolvedValueOnce(response(accounts)).mockResolvedValueOnce(response({}, 500)).mockResolvedValueOnce(response({}, 404));
     expect(await discover()).toMatchObject({ error: "request_failed", cards: [] });
+  });
+  it("reads offers from Chase's marketing gateway and falls back to the profile gateway", async () => {
+    fetchMock.mockResolvedValueOnce(response(accounts)).mockResolvedValueOnce(response(offers()));
+    expect(await discover()).toMatchObject({ offerCounts: { one: 2 } });
+    const [, [gatewayUrl, gatewayInit]] = fetchMock.mock.calls;
+    expect(String(gatewayUrl)).toContain("/svc/gw/mkt/secure/gateway/ccb/marketing/offer-management/");
+    expect(gatewayInit.headers["x-jpmc-client-request-id"]).toEqual(expect.any(String));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(response(accounts)).mockResolvedValueOnce(response({}, 404)).mockResolvedValueOnce(response(offers()));
+    expect(await discover()).toMatchObject({ offerCounts: { one: 2 } });
+    expect(String(fetchMock.mock.calls[2][0])).toContain("/svc/wr/profile/secure/gateway/");
   });
   it("reports an expired session and malformed responses instead of zero offers", async () => {
     fetchMock.mockResolvedValueOnce(response(accounts));
@@ -75,7 +88,7 @@ describe("Chase discovery and activation boundary", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
   it("does not claim an accepted request activated the offer when verification fails", async () => {
-    fetchMock.mockResolvedValueOnce(response(offers())).mockResolvedValueOnce(response({})).mockResolvedValueOnce(response({}, 500));
+    fetchMock.mockResolvedValueOnce(response(offers())).mockResolvedValueOnce(response({})).mockResolvedValueOnce(response({}, 500)).mockResolvedValueOnce(response({}, 500));
     listener({ type: "CHASE_OFFERS_RUN", runId: "run", selectedCardKeys: ["one"], allCardIds: ["one"],
       cards: [{ id: "one", name: "Card" }], selectedOfferIdsByCard: { one: ["chosen"] } }, {}, () => {});
     await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "CHASE_OFFERS_COMPLETE", added: 0, unverified: 1 })));
