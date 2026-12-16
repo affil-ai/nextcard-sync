@@ -4,6 +4,8 @@ import { registerBofaOffers } from "./bofa-offers";
 import { registerDoorDashTest } from "./doordash";
 registerDoorDashTest();
 import { registerInstallWelcome } from "../lib/welcome";
+import { captureError, captureEvent } from "../lib/analytics";
+import { ANALYTICS_CAPTURE_MESSAGE, installGlobalErrorReporting } from "../lib/analytics-events";
 import type { NextCardAuth, ProviderId, PushToNextCardResult } from "../lib/types";
 import {
   clearAuth,
@@ -76,6 +78,8 @@ import {
   initializeMerchantOfferAlertMonitor,
 } from "./merchant-offer-alerts";
 import { createOfferOperationStore } from "./offer-operation-store";
+import { offerOperationAnalyticsEvent } from "./offer-operation-analytics";
+import { providerSyncAnalyticsEvent } from "./provider-sync-analytics";
 import { createOfferOperationCoordinator } from "./offer-operation-coordinator";
 import { createTravelSyncCoordinator } from "./travel-sync-coordinator";
 
@@ -91,9 +95,40 @@ const activeHouseholdTargets = new Map<ProviderId, HouseholdSyncTarget>();
 const PENDING_HOUSEHOLD_CONFIRMATION_KEY =
   "pending_household_sync_confirmation_v2";
 
-const stateStore = createRuntimeStateStore();
+const stateStore = createRuntimeStateStore({
+  onStatusChange: (providerId, previous, next) => {
+    const tracked = providerSyncAnalyticsEvent(providerId, previous, next);
+    if (!tracked) return;
+    void captureEvent(tracked.event, tracked.properties);
+    if (next.status === "error") {
+      const error = new Error(next.error ?? "Sync failed");
+      error.name = "ProviderSyncFailed";
+      void captureError(error, {
+        source: "provider_sync",
+        provider: providerId,
+        fingerprint: `provider_sync_failed:${providerId}:${tracked.properties.error ?? "unknown"}`,
+      });
+    }
+  },
+});
 const cancelRun = createSyncRunCanceller(stateStore);
-const offerOperations = createOfferOperationStore();
+const offerOperations = createOfferOperationStore({
+  onPhaseChange: (previous, next) => {
+    const tracked = offerOperationAnalyticsEvent(previous, next);
+    if (tracked) void captureEvent(tracked.event, tracked.properties);
+    if (next.phase === "failed") {
+      // One error tracking issue per issuer and failure message, so a broken issuer read alerts.
+      const error = new Error(next.error ?? "Offer run failed");
+      error.name = "OfferOperationFailed";
+      void captureError(error, {
+        source: "offer_operation",
+        issuer: next.issuer,
+        previous_phase: previous?.phase ?? null,
+        fingerprint: `offer_operation_failed:${next.issuer}:${next.error ?? "unknown"}`,
+      });
+    }
+  },
+});
 let bofaOffers: ReturnType<typeof registerBofaOffers> | null = null;
 let legacyOfferStarting = false;
 const offerCoordinator = createOfferOperationCoordinator(
@@ -1280,6 +1315,20 @@ registerNavigationGuard({
   cancelRun,
 });
 void initializeMerchantOfferAlertMonitor();
+
+installGlobalErrorReporting(self, "service_worker", (error, context) => void captureError(error, context));
+chrome.runtime.onInstalled.addListener((details) => {
+  if (details.reason !== "install" && details.reason !== "update") return;
+  void captureEvent(details.reason === "install" ? "extension_installed" : "extension_updated", {
+    previous_version: details.previousVersion,
+  });
+});
+// Extension pages forward their events here so all events share the service worker's identity.
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (sender.id !== chrome.runtime.id || message?.type !== ANALYTICS_CAPTURE_MESSAGE) return;
+  if (typeof message.event !== "string" || typeof message.properties !== "object" || message.properties === null) return;
+  void captureEvent(message.event, message.properties);
+});
 
 chrome.runtime.onMessage.addListener(
   createMessageRouter({

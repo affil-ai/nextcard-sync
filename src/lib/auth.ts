@@ -11,6 +11,7 @@
 
 import type { NextCardAuth } from "./types";
 import { REWARDS_SUMMARIES_STORAGE_KEY } from "./rewards-summary";
+import { ANALYTICS_STORAGE_KEY } from "./analytics";
 
 const STORAGE_KEY = "nextcard_auth";
 
@@ -45,6 +46,8 @@ export async function clearAuth(expectedGeneration?: number): Promise<void> {
     key === STORAGE_KEY
     || key === "nextcard_extension_profile"
     || key === REWARDS_SUMMARIES_STORAGE_KEY
+    // Rotating the anonymous analytics ID keeps the next person's events off this person.
+    || key === ANALYTICS_STORAGE_KEY
     || key === "nextcard_offer_operation_snapshot_v1"
     || key === "offerUrlCache"
     || key === "detectedOfferUrlCache"

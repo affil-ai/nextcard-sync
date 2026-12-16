@@ -47,6 +47,10 @@ export function normalizeExtensionProfile(value: unknown): ExtensionProfile | nu
 
   return {
     accountLevel: __MOCK_FREE_PLAN__ ? "free" : accountLevel,
+    analyticsDistinctId:
+      typeof value.analyticsDistinctId === "string" && value.analyticsDistinctId
+        ? value.analyticsDistinctId
+        : undefined,
     allowedProviders: normalizeProviderList(value.allowedProviders),
     lockedProviders: normalizeProviderList(value.lockedProviders),
     offersFirstUiEnabled:

@@ -3,6 +3,7 @@ import type {
   LoginState,
   ProviderId,
   ProviderSyncState,
+  SyncStatus,
 } from "../../lib/types";
 import { getHouseholdProviderStorageKey, householdOperationScopesMatch } from "../../lib/household-context";
 import type { HouseholdSyncTarget } from "../../lib/household-context";
@@ -35,7 +36,10 @@ function getRunKey(providerId: ProviderId, attemptId: string) {
   return `${providerId}:${attemptId}`;
 }
 
-export function createRuntimeStateStore() {
+export function createRuntimeStateStore(options: {
+  /** Called when a provider's sync status changes. */
+  onStatusChange?: (providerId: ProviderId, previous: SyncStatus, next: RuntimeState) => void;
+} = {}) {
   let householdScope: {
     accountScopeId: string;
     memberId: string;
@@ -179,7 +183,11 @@ export function createRuntimeStateStore() {
   }
 
   function updateProvider(providerId: ProviderId, updates: Partial<RuntimeState>) {
+    const previousStatus = states[providerId].status;
     Object.assign(states[providerId], updates);
+    if (states[providerId].status !== previousStatus) {
+      options.onStatusChange?.(providerId, previousStatus, states[providerId]);
+    }
     if (
       updates.status
       && updates.status !== "detecting_login"

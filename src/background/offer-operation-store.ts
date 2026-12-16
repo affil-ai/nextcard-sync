@@ -16,7 +16,10 @@ import type { HouseholdOperationScope } from "../lib/household-context";
 type OperationPatch = Partial<Omit<OfferOperationState, "runId" | "issuer" | "startedAt">>;
 const UNATTACHED_OPENING_TTL_MS = 30_000;
 
-export function createOfferOperationStore() {
+export function createOfferOperationStore(options: {
+  /** Called after each persisted phase change; `previous` is null for a new run. */
+  onPhaseChange?: (previous: OfferOperationState | null, next: OfferOperationState) => void;
+} = {}) {
   let snapshot: OfferOperationSnapshot = { active: null, history: {} };
   let hydrated = false;
   let hydrationPromise: Promise<OfferOperationSnapshot> | null = null;
@@ -131,6 +134,7 @@ export function createOfferOperationStore() {
             history: { ...snapshot.history, [issuer]: state },
           };
           await persist();
+          options.onPhaseChange?.(null, state);
           resolveResult({ ok: true, state });
         } catch (error) {
           rejectResult(error);
@@ -157,6 +161,7 @@ export function createOfferOperationStore() {
       history: { ...snapshot.history, [next.issuer]: next },
     };
     await persist();
+    if (next.phase !== current.phase) options.onPhaseChange?.(current, next);
     return next;
   }
 

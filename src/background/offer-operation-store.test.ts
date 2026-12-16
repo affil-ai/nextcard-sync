@@ -6,6 +6,7 @@ import {
   type OfferIssuer,
 } from "../lib/offer-operation";
 import { createOfferOperationStore } from "./offer-operation-store";
+import { offerOperationAnalyticsEvent } from "./offer-operation-analytics";
 
 const storage = new Map<string, unknown>();
 const getTab = vi.fn();
@@ -34,6 +35,20 @@ beforeEach(() => {
 });
 
 describe("background offer operation store", () => {
+  it("reports run start and each phase milestone for analytics, but not progress within a phase", async () => {
+    const events: Array<string | undefined> = [];
+    const store = createOfferOperationStore({
+      onPhaseChange: (previous, next) => events.push(offerOperationAnalyticsEvent(previous, next)?.event),
+    });
+    const started = await store.start("chase");
+    if (!started.ok) throw new Error("Expected the run to start");
+    await store.patch(started.state.runId, { phase: "checking" });
+    await store.patch(started.state.runId, { error: null });
+    await store.patch(started.state.runId, { phase: "failed", error: "Chase could not return your offers. Try checking again." });
+    expect(events).toEqual(["offer_check_started", undefined, "offer_operation_failed"]);
+  });
+
+
   it("freezes the household member scope for active and completed run lookups", async () => {
     const store = createOfferOperationStore();
     const scope = {

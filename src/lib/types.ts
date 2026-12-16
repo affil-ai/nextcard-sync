@@ -164,6 +164,8 @@ export interface NextCardAuth {
 
 export interface ExtensionProfile {
   accountLevel: "free" | "pro";
+  /** The signed-in person's analytics ID, the same distinct ID nextcard web uses. */
+  analyticsDistinctId?: string;
   allowedProviders: ProviderId[];
   lockedProviders: ProviderId[];
   upgradeUrl: string;

@@ -1,5 +1,6 @@
 import { readOfferSelection, selectEligibleOffers } from "../lib/offer-selection";
 import { readOfferContent } from "../lib/offer-content";
+import { forwardAnalyticsEvent } from "../lib/analytics-events";
 
 /**
  * Chase Offers — discover cards and enroll all eligible merchant offers.
@@ -103,7 +104,13 @@ async function discoverCards(): Promise<ChaseCard[]> {
       },
       credentials: "include",
       body: "refresh=false",
+    }).catch((error: unknown) => {
+      forwardAnalyticsEvent("issuer_request_failed", { issuer: "chase", endpoint: "accounts_list", status: "network_error" });
+      throw error;
     });
+    if (!resp.ok) {
+      forwardAnalyticsEvent("issuer_request_failed", { issuer: "chase", endpoint: "accounts_list", status: resp.status });
+    }
 
     const data = await readChaseResponse(resp);
     if (!Array.isArray(data.accounts)) throw new ChaseReadError("invalid_response");
@@ -143,7 +150,9 @@ async function fetchCustomerOffers(host: string, headers: Record<string, string>
       credentials: "include",
     }).catch(() => null);
     if (resp?.ok) return resp;
-    console.warn("[NextCard Chase Offers] offer read failed", { gateway, status: resp?.status ?? "network_error" });
+    const status = resp?.status ?? "network_error";
+    console.warn("[NextCard Chase Offers] offer read failed", { gateway, status });
+    forwardAnalyticsEvent("issuer_request_failed", { issuer: "chase", endpoint: "customer_offers", gateway, status });
     primaryFailure ??= resp;
   }
   if (primaryFailure) return primaryFailure;

@@ -18,6 +18,7 @@ beforeEach(() => {
           "pendingDetectedOfferSyncs::account-a::member-a::1": [],
           "nextcard_doordash_provider_view_v2::member-a": {},
           "nextcard_doordash_provider_view_v2::member-b": {},
+          nextcard_analytics_identity_v1: { anonymousId: "anon", identifiedId: "user" },
           unrelatedPreference: true,
         })),
         remove: storageRemove,
@@ -34,6 +35,7 @@ describe("clearAuth", () => {
     if (!Array.isArray(removed)) throw new Error("Expected removed storage keys");
     expect(removed).toEqual(expect.arrayContaining([
       "nextcard_auth",
+      "nextcard_analytics_identity_v1",
       "nextcard_doordash_provider_view_v2::member-a",
       "nextcard_doordash_provider_view_v2::member-b",
       "pendingDetectedOfferSyncs",

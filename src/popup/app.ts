@@ -1,6 +1,8 @@
 import type { BofaOffersSetupState, OffersSetupIssuer } from "./offers-setup";
 import { isOffersSetupIssuer } from "./offers-setup";
 import { OfferReview } from "./offer-review";
+import { forwardAnalyticsError, installGlobalErrorReporting } from "../lib/analytics-events";
+installGlobalErrorReporting(window, "popup", forwardAnalyticsError);
 const offerReview = new OfferReview();
 import { WELCOME_PAGE_PATH } from "../lib/welcome";
 import type {
