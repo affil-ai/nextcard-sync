@@ -5,6 +5,7 @@ on:
     tags:
       - "v*"
       - "!v0.9.10" # This release will be submitted to the store manually.
+      - "!v0.9.11" # Keep the GitHub release separate from store submission.
   workflow_dispatch:
 
 jobs:
