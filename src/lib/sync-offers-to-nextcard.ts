@@ -65,13 +65,9 @@ function isTerminalOfferScopeError(error: string | null | undefined) {
 async function getIssuerCardKey(issuer: string, issuerCardId: string): Promise<string> {
   if (!issuerCardId) return "";
 
-  const payload = new TextEncoder().encode(
+  const value = await sha256Hex(
     `nextcard:issuer-card:v1:${issuer.trim().toLowerCase()}:${issuerCardId}`,
   );
-  const digest = await crypto.subtle.digest("SHA-256", payload);
-  const value = Array.from(new Uint8Array(digest))
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
   return `v1:${value}`;
 }
 
@@ -300,6 +296,10 @@ async function saveOfferMaps(
   const { enrolled, detected } = splitOfferMapByStatus(offerMap);
   const enrolledKey = getHouseholdScopedStorageKey(OFFER_URL_CACHE_KEY, scope);
   const detectedKey = getHouseholdScopedStorageKey(DETECTED_OFFER_URL_CACHE_KEY, scope);
+  // Locally rebuilt caches no longer match the server revision.
+  await chrome.storage.local.remove(
+    getHouseholdScopedStorageKey(OFFER_URL_CACHE_REVISION_KEY, scope),
+  );
   await chrome.storage.local.set({
     [enrolledKey]: enrolled,
     [detectedKey]: detected,
@@ -358,6 +358,10 @@ async function updateOfferUrlCache(payload: OfferSyncPayload): Promise<void> {
     }
 
     if (generation !== getAuthGeneration()) return;
+    // A locally edited cache no longer matches the server revision.
+    await chrome.storage.local.remove(
+      getHouseholdScopedStorageKey(OFFER_URL_CACHE_REVISION_KEY, payload.scope),
+    );
     await chrome.storage.local.set({ [storageKey]: cache });
     if (generation !== getAuthGeneration()) {
       await removeStorageValuesIfUnchanged({ [storageKey]: cache });
@@ -913,9 +917,161 @@ export async function retryPendingOfferSyncs(
   );
 }
 
-/** Pull offers from backend and rebuild both URL caches. Call on startup/re-auth. */
-export async function pullOfferUrlCache(
-  scope: HouseholdOperationScope | null = null,
+export const OFFER_URL_CACHE_REVISION_KEY = "offerUrlCacheRevision";
+const INITIAL_OFFER_REVISION = "initial";
+const OFFER_REVISION_MAX_LENGTH = 512;
+
+interface StoredOfferUrlCacheRevision {
+  version: 1;
+  revision: string;
+  /** Digest of the signed-in session, protocol and household scope the revision belongs to. */
+  binding: string;
+  /** Digest of both URL caches exactly as written alongside the revision. */
+  cacheFingerprint: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// The server's revision is opaque. Accept only bounded, printable,
+// whitespace-free values so a malformed reply cannot poison later requests.
+function isValidOfferRevision(value: unknown): value is string {
+  return typeof value === "string"
+    && value.length > 0
+    && value.length <= OFFER_REVISION_MAX_LENGTH
+    && value !== INITIAL_OFFER_REVISION
+    && /^[\x21-\x7e]+$/.test(value);
+}
+
+function isStoredOfferUrlCacheRevision(
+  value: unknown,
+): value is StoredOfferUrlCacheRevision {
+  return isRecord(value)
+    && value.version === 1
+    && isValidOfferRevision(value.revision)
+    && typeof value.binding === "string"
+    && typeof value.cacheFingerprint === "string";
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+// Local-only digest. It never leaves the device and is never sent as the revision.
+function getOfferRevisionBinding(
+  auth: { token: string; email: string | null },
+  scope: HouseholdOperationScope | null,
+) {
+  return sha256Hex(JSON.stringify([
+    "nextcard:offer-revision-binding:v1",
+    scope ? 2 : 1,
+    auth.token,
+    auth.email,
+    scope?.accountScopeId ?? null,
+    scope?.memberId ?? null,
+    scope?.memberLifecycleVersion ?? null,
+    scope?.contextRevision ?? null,
+  ]));
+}
+
+function getOfferCacheFingerprint(enrolled: unknown, detected: unknown) {
+  return sha256Hex(JSON.stringify([enrolled, detected]));
+}
+
+interface OfferUrlCacheKeys {
+  enrolledKey: string;
+  detectedKey: string;
+  revisionKey: string;
+}
+
+function getOfferUrlCacheKeys(scope: HouseholdOperationScope | null): OfferUrlCacheKeys {
+  return {
+    enrolledKey: getHouseholdScopedStorageKey(OFFER_URL_CACHE_KEY, scope),
+    detectedKey: getHouseholdScopedStorageKey(DETECTED_OFFER_URL_CACHE_KEY, scope),
+    revisionKey: getHouseholdScopedStorageKey(OFFER_URL_CACHE_REVISION_KEY, scope),
+  };
+}
+
+/**
+ * Returns the stored revision only when it belongs to this session and scope
+ * and both caches are present and unchanged since that revision was stored.
+ */
+async function readUsableOfferRevision(
+  keys: OfferUrlCacheKeys,
+  binding: string,
+): Promise<StoredOfferUrlCacheRevision | null> {
+  const stored = await chrome.storage.local.get([
+    keys.enrolledKey,
+    keys.detectedKey,
+    keys.revisionKey,
+  ]);
+  const record = stored[keys.revisionKey];
+  const enrolled = stored[keys.enrolledKey];
+  const detected = stored[keys.detectedKey];
+  if (!isStoredOfferUrlCacheRevision(record) || record.binding !== binding) return null;
+  if (!isRecord(enrolled) || !isRecord(detected)) return null;
+  const fingerprint = await getOfferCacheFingerprint(enrolled, detected);
+  return fingerprint === record.cacheFingerprint ? record : null;
+}
+
+type PulledOffer = {
+  portalAction?: CachedOffer["portalAction"];
+  activationExpiresAt?: string | null;
+  issuerOfferId?: string;
+  merchantName: string;
+  merchantUrl: string | null;
+  offerValue: string | null;
+  issuer: string;
+  cardName: string;
+  cardLastDigits: string | null;
+  expirationDate: string | null;
+  rewardType: "percentage" | "flat_cash" | "points" | null;
+  rewardAmount: number | null;
+  status?: MerchantOfferSyncStatus;
+};
+
+function buildOfferUrlCaches(offers: unknown[]) {
+  const enrolledCache: OfferUrlCache = {};
+  const detectedCache: OfferUrlCache = {};
+
+  for (const value of offers) {
+    if (!isRecord(value)) continue;
+    const offer = value as PulledOffer;
+    if (typeof offer.merchantUrl !== "string" || !offer.merchantUrl) continue;
+    const host = normalizeHostname(offer.merchantUrl);
+    if (!host || isIssuerOfferHost(host)) continue;
+
+    const entry: CachedOffer = {
+      merchantName: offer.merchantName,
+      offerValue: offer.offerValue,
+      cardName: offer.cardName,
+      cardLastDigits: offer.cardLastDigits,
+      expirationDate: offer.expirationDate,
+      issuer: offer.issuer,
+      rewardType: offer.rewardType,
+      rewardAmount: offer.rewardAmount,
+      status: offer.status,
+      portalAction: offer.portalAction,
+      activationExpiresAt: offer.activationExpiresAt,
+      issuerOfferId: offer.issuerOfferId,
+    };
+
+    const target = offer.status === "detected" ? detectedCache : enrolledCache;
+    if (!target[host]) {
+      target[host] = [entry];
+    } else {
+      target[host].push(entry);
+    }
+  }
+  return { enrolledCache, detectedCache };
+}
+
+async function runOfferUrlCachePull(
+  scope: HouseholdOperationScope | null,
 ): Promise<void> {
   try {
     const generation = getAuthGeneration();
@@ -923,13 +1079,22 @@ export async function pullOfferUrlCache(
     if (!auth) return;
     if (!await offerSyncScopeIsCurrent(scope)) return;
 
-    const endpoint = scope
-      ? `${__CONVEX_SITE_URL__}/extension/v2/offers-pull?${new URLSearchParams({
+    const keys = getOfferUrlCacheKeys(scope);
+    const binding = await getOfferRevisionBinding(auth, scope);
+    const local = await readUsableOfferRevision(keys, binding);
+    const offerRevision = local?.revision ?? INITIAL_OFFER_REVISION;
+
+    const query = new URLSearchParams(scope
+      ? {
           memberId: scope.memberId,
           contextRevision: scope.contextRevision,
           memberLifecycleVersion: String(scope.memberLifecycleVersion),
-        }).toString()}`
-      : `${__CONVEX_SITE_URL__}/extension/offers-pull`;
+          offerRevision,
+        }
+      : { offerRevision });
+    const endpoint = scope
+      ? `${__CONVEX_SITE_URL__}/extension/v2/offers-pull?${query.toString()}`
+      : `${__CONVEX_SITE_URL__}/extension/offers-pull?${query.toString()}`;
     const response = await fetch(endpoint, {
       method: "GET",
       headers: {
@@ -946,72 +1111,100 @@ export async function pullOfferUrlCache(
 
     if (!response.ok) return;
 
-    const data = await response.json();
-    const offers: Array<{
-      portalAction?: CachedOffer["portalAction"];
-      activationExpiresAt?: string | null;
-      issuerOfferId?: string;
-      merchantName: string;
-      merchantUrl: string | null;
-      offerValue: string | null;
-      issuer: string;
-      cardName: string;
-      cardLastDigits: string | null;
-      expirationDate: string | null;
-      rewardType: "percentage" | "flat_cash" | "points" | null;
-      rewardAmount: number | null;
-      status?: MerchantOfferSyncStatus;
-    }> = data.offers ?? [];
+    // Malformed replies keep whatever the caches already hold.
+    const data: unknown = await response.json().catch(() => null);
+    if (!isRecord(data)) return;
 
-    const enrolledCache: OfferUrlCache = {};
-    const detectedCache: OfferUrlCache = {};
-
-    for (const offer of offers) {
-      if (!offer.merchantUrl) continue;
-      const host = normalizeHostname(offer.merchantUrl);
-      if (!host || isIssuerOfferHost(host)) continue;
-
-      const entry: CachedOffer = {
-        merchantName: offer.merchantName,
-        offerValue: offer.offerValue,
-        cardName: offer.cardName,
-        cardLastDigits: offer.cardLastDigits,
-        expirationDate: offer.expirationDate,
-        issuer: offer.issuer,
-        rewardType: offer.rewardType,
-        rewardAmount: offer.rewardAmount,
-        status: offer.status,
-        portalAction: offer.portalAction,
-        activationExpiresAt: offer.activationExpiresAt,
-        issuerOfferId: offer.issuerOfferId,
-      };
-
-      const target = offer.status === "detected" ? detectedCache : enrolledCache;
-      if (!target[host]) {
-        target[host] = [entry];
-      } else {
-        target[host].push(entry);
+    if (data.unchanged === true) {
+      // Only meaningful as a reply to the revision this device actually holds.
+      if (!local || !isValidOfferRevision(data.offerRevision)) return;
+      if (data.offerRevision === local.revision) return;
+      if (!await offerSyncScopeIsCurrent(scope)) return;
+      if (generation !== getAuthGeneration()) return;
+      // Caches may have changed while the request was in flight.
+      const latest = await readUsableOfferRevision(keys, binding);
+      if (!latest || latest.revision !== local.revision) return;
+      const next: StoredOfferUrlCacheRevision = { ...latest, revision: data.offerRevision };
+      await chrome.storage.local.set({ [keys.revisionKey]: next });
+      if (generation !== getAuthGeneration()) {
+        await removeStorageValuesIfUnchanged({ [keys.revisionKey]: next });
       }
+      return;
     }
 
-    if (!await offerSyncScopeIsCurrent(scope)) return;
+    if (!Array.isArray(data.offers)) return;
+    const { enrolledCache, detectedCache } = buildOfferUrlCaches(data.offers);
+    // Servers without conditional refresh send no revision; keep pulling in full.
+    const revisionRecord: StoredOfferUrlCacheRevision | null =
+      isValidOfferRevision(data.offerRevision)
+        ? {
+            version: 1,
+            revision: data.offerRevision,
+            binding,
+            cacheFingerprint: await getOfferCacheFingerprint(enrolledCache, detectedCache),
+          }
+        : null;
 
-    const enrolledKey = getHouseholdScopedStorageKey(OFFER_URL_CACHE_KEY, scope);
-    const detectedKey = getHouseholdScopedStorageKey(DETECTED_OFFER_URL_CACHE_KEY, scope);
+    if (!await offerSyncScopeIsCurrent(scope)) return;
     if (generation !== getAuthGeneration()) return;
-    await chrome.storage.local.set({
-      [enrolledKey]: enrolledCache,
-      [detectedKey]: detectedCache,
-    });
+
+    const written: Record<string, unknown> = {
+      [keys.enrolledKey]: enrolledCache,
+      [keys.detectedKey]: detectedCache,
+    };
+    if (revisionRecord) {
+      written[keys.revisionKey] = revisionRecord;
+    } else {
+      await chrome.storage.local.remove(keys.revisionKey);
+    }
+    await chrome.storage.local.set(written);
     if (generation !== getAuthGeneration()) {
-      await removeStorageValuesIfUnchanged({
-        [enrolledKey]: enrolledCache,
-        [detectedKey]: detectedCache,
-      });
+      await removeStorageValuesIfUnchanged(written);
     }
   } catch (e) {
     console.error("[NextCard Offers] pullOfferUrlCache error:", e);
   }
+}
+
+interface OfferPullQueue {
+  tail: Promise<void>;
+  waiting: Promise<void> | null;
+}
+
+const offerPullQueues = new Map<string, OfferPullQueue>();
+
+/**
+ * Pull offers from backend and rebuild both URL caches. Call on startup/re-auth.
+ *
+ * Pulls for one session and scope run one at a time. Callers that arrive while
+ * a pull is running share a single follow-up pull, so each caller still sees a
+ * pull that started after it asked.
+ */
+export function pullOfferUrlCache(
+  scope: HouseholdOperationScope | null = null,
+): Promise<void> {
+  const queueKey = JSON.stringify([
+    getAuthGeneration(),
+    scope?.accountScopeId ?? null,
+    scope?.memberId ?? null,
+    scope?.memberLifecycleVersion ?? null,
+    scope?.contextRevision ?? null,
+  ]);
+  const queue = offerPullQueues.get(queueKey);
+  if (queue?.waiting) return queue.waiting;
+
+  const state: OfferPullQueue = queue ?? { tail: Promise.resolve(), waiting: null };
+  const pull = state.tail.then(() => {
+    if (state.waiting === pull) state.waiting = null;
+    return runOfferUrlCachePull(scope);
+  });
+  state.waiting = pull;
+  state.tail = pull;
+  offerPullQueues.set(queueKey, state);
+  void pull.then(() => {
+    if (state.tail === pull) offerPullQueues.delete(queueKey);
+  });
+  return pull;
 }
 
 const offerTermsLookupSchema = z.array(z.object({

@@ -51,6 +51,7 @@ export async function clearAuth(expectedGeneration?: number): Promise<void> {
     || key === "nextcard_offer_operation_snapshot_v1"
     || key === "offerUrlCache"
     || key === "detectedOfferUrlCache"
+    || key === "offerUrlCacheRevision"
     || key === "pendingOfferSyncs"
     || key === "pendingDetectedOfferSyncs"
     || key === "bofa_portal_operation"
@@ -73,6 +74,7 @@ export async function clearAuth(expectedGeneration?: number): Promise<void> {
     || key.startsWith("rewards_summaries_v2::")
     || key.startsWith("offerUrlCache::")
     || key.startsWith("detectedOfferUrlCache::")
+    || key.startsWith("offerUrlCacheRevision::")
     || key.startsWith("pendingOfferSyncs::")
     || key.startsWith("pendingDetectedOfferSyncs::")
   ));

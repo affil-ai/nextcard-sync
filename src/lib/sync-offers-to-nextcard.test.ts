@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getAuth } from "./auth";
+import { getAuth, getAuthGeneration } from "./auth";
 import {
   getCurrentHouseholdOperationScope,
   isLegacyHouseholdOperationMode,
@@ -94,10 +94,13 @@ const detectedPayload: DetectedOfferSyncPayload = {
 
 const storageGet = vi.fn();
 const storageSet = vi.fn();
+const storageRemove = vi.fn();
 
 beforeEach(() => {
   storageGet.mockReset();
   storageSet.mockReset();
+  storageRemove.mockReset();
+  storageRemove.mockResolvedValue(undefined);
   vi.mocked(getAuth).mockReset();
   vi.mocked(getAuth).mockResolvedValue({
     token: "token",
@@ -115,6 +118,7 @@ beforeEach(() => {
       local: {
         get: storageGet,
         set: storageSet,
+        remove: storageRemove,
       },
     },
   });
@@ -788,6 +792,44 @@ describe("syncDetectedOffersToNextCard", () => {
 });
 
 describe("pullOfferUrlCache", () => {
+  const scopedEnrolledKey = "offerUrlCache::account%3Aowner-a::member-primary::1";
+  const scopedDetectedKey = "detectedOfferUrlCache::account%3Aowner-a::member-primary::1";
+  const scopedRevisionKey = "offerUrlCacheRevision::account%3Aowner-a::member-primary::1";
+  const pulledOffer = { ...payload.offers[0], cardName: "Sapphire", cardLastDigits: "1234", issuer: "chase" };
+
+  // chrome.storage.local round-trips values through JSON, so mirror that.
+  function useMemoryStorage(initial: Record<string, unknown> = {}) {
+    const data = new Map<string, unknown>(Object.entries(initial));
+    storageGet.mockImplementation(async (keys: string | string[] | null) => {
+      const wanted = keys === null ? [...data.keys()] : Array.isArray(keys) ? keys : [keys];
+      return Object.fromEntries(wanted.filter((key) => data.has(key)).map((key) => [key, data.get(key)]));
+    });
+    storageSet.mockImplementation(async (items: Record<string, unknown>) => {
+      for (const [key, value] of Object.entries(items)) data.set(key, JSON.parse(JSON.stringify(value)));
+    });
+    storageRemove.mockImplementation(async (keys: string | string[]) => {
+      for (const key of Array.isArray(keys) ? keys : [keys]) data.delete(key);
+    });
+    return data;
+  }
+
+  function respondWith(...bodies: Array<unknown | (() => unknown)>) {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => {
+      const next = bodies.length > 1 ? bodies.shift() : bodies[0];
+      const body = typeof next === "function" ? (next as () => unknown)() : next;
+      if (body instanceof Error) throw body;
+      if (body === "http-500") return { ok: false, status: 500, json: async () => ({}) };
+      if (body === "bad-json") return { ok: true, json: async () => { throw new SyntaxError("bad json"); } };
+      return { ok: true, json: async () => body };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  function sentRevision(fetchMock: ReturnType<typeof respondWith>, call: number) {
+    return new URL(String(fetchMock.mock.calls[call][0])).searchParams.get("offerRevision");
+  }
+
   it("caches merchant destinations without treating BofA portal URLs as merchants", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => ({
       ok: true,
@@ -797,30 +839,24 @@ describe("pullOfferUrlCache", () => {
         { ...payload.offers[0], merchantUrl: "https://example.com/", portalAction: "ready" },
       ] }),
     })));
-    storageSet.mockResolvedValue(undefined);
+    const data = useMemoryStorage();
     await pullOfferUrlCache(householdScope);
-    expect(storageSet).toHaveBeenCalledWith({
-      "offerUrlCache::account%3Aowner-a::member-primary::1": {
-        "example.com": [expect.objectContaining({ merchantName: "Example", portalAction: "ready" })],
-      },
-      "detectedOfferUrlCache::account%3Aowner-a::member-primary::1": {},
+    expect(data.get(scopedEnrolledKey)).toEqual({
+      "example.com": [expect.objectContaining({ merchantName: "Example", portalAction: "ready" })],
     });
+    expect(data.get(scopedDetectedKey)).toEqual({});
   });
 
   it("keeps ordinary accounts on the legacy offer pull and cache", async () => {
     vi.mocked(getCurrentHouseholdOperationScope).mockResolvedValue(null);
     vi.mocked(isLegacyHouseholdOperationMode).mockResolvedValue(true);
-    const fetchMock = vi.fn(async () => ({
-      ok: true,
-      json: async () => ({ offers: [] }),
-    }));
-    vi.stubGlobal("fetch", fetchMock);
-    storageSet.mockResolvedValue(undefined);
+    const fetchMock = respondWith({ offers: [] });
+    useMemoryStorage();
 
     await pullOfferUrlCache(null);
 
     expect(fetchMock).toHaveBeenCalledWith(
-      expect.stringContaining("/extension/offers-pull"),
+      expect.stringContaining("/extension/offers-pull?offerRevision=initial"),
       expect.objectContaining({
         headers: expect.not.objectContaining({
           "X-Nextcard-Protocol-Version": "2",
@@ -834,18 +870,14 @@ describe("pullOfferUrlCache", () => {
   });
 
   it("pulls and stores offers for the frozen household member scope", async () => {
-    const fetchMock = vi.fn(async () => ({
-      ok: true,
-      json: async () => ({ offers: [] }),
-    }));
-    vi.stubGlobal("fetch", fetchMock);
-    storageSet.mockResolvedValue(undefined);
+    const fetchMock = respondWith({ offers: [] });
+    useMemoryStorage();
 
     await pullOfferUrlCache(householdScope);
 
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining(
-        "/extension/v2/offers-pull?memberId=member-primary&contextRevision=revision-1&memberLifecycleVersion=1",
+        "/extension/v2/offers-pull?memberId=member-primary&contextRevision=revision-1&memberLifecycleVersion=1&offerRevision=initial",
       ),
       expect.objectContaining({
         headers: expect.objectContaining({
@@ -855,9 +887,318 @@ describe("pullOfferUrlCache", () => {
       }),
     );
     expect(storageSet).toHaveBeenCalledWith({
-      "offerUrlCache::account%3Aowner-a::member-primary::1": {},
-      "detectedOfferUrlCache::account%3Aowner-a::member-primary::1": {},
+      [scopedEnrolledKey]: {},
+      [scopedDetectedKey]: {},
     });
+  });
+
+  it("stores the revision with both caches and sends it back encoded on the next pull", async () => {
+    const revision = "rev+a/b==&token=x";
+    const fetchMock = respondWith(
+      { offers: [pulledOffer], offerRevision: revision },
+      { unchanged: true, offerRevision: revision },
+    );
+    const data = useMemoryStorage();
+
+    await pullOfferUrlCache(householdScope);
+    expect(sentRevision(fetchMock, 0)).toBe("initial");
+    // Caches and revision land in one write so readers never see a mismatch.
+    expect(storageSet).toHaveBeenCalledTimes(1);
+    expect(Object.keys(storageSet.mock.calls[0][0]).sort()).toEqual(
+      [scopedDetectedKey, scopedEnrolledKey, scopedRevisionKey].sort(),
+    );
+    const cachedBefore = data.get(scopedEnrolledKey);
+
+    await pullOfferUrlCache(householdScope);
+    const url = String(fetchMock.mock.calls[1][0]);
+    expect(url).toContain(`offerRevision=${encodeURIComponent(revision).replace(/%20/g, "+")}`);
+    expect(sentRevision(fetchMock, 1)).toBe(revision);
+    expect(new URL(url).searchParams.get("token")).toBeNull();
+    // An unchanged reply keeps both caches and writes nothing.
+    expect(storageSet).toHaveBeenCalledTimes(1);
+    expect(storageRemove).not.toHaveBeenCalled();
+    expect(data.get(scopedEnrolledKey)).toEqual(cachedBefore);
+  });
+
+  it("never puts the auth token in the URL or uses it as the revision", async () => {
+    vi.mocked(getAuth).mockResolvedValue({
+      token: "secret-extension-token",
+      name: null,
+      email: null,
+      signedInAt: "2026-07-28T12:00:00.000Z",
+    });
+    const fetchMock = respondWith(
+      { offers: [], offerRevision: "rev-1" },
+      { unchanged: true, offerRevision: "rev-1" },
+    );
+    const data = useMemoryStorage();
+
+    await pullOfferUrlCache(householdScope);
+    await pullOfferUrlCache(householdScope);
+
+    for (const [url] of fetchMock.mock.calls) {
+      expect(String(url)).not.toContain("secret-extension-token");
+    }
+    expect(JSON.stringify(data.get(scopedRevisionKey))).not.toContain("secret-extension-token");
+  });
+
+  it("adopts a rotated revision from an unchanged reply without touching the caches", async () => {
+    const fetchMock = respondWith(
+      { offers: [pulledOffer], offerRevision: "rev-1" },
+      { unchanged: true, offerRevision: "rev-2" },
+      { unchanged: true, offerRevision: "rev-2" },
+    );
+    const data = useMemoryStorage();
+
+    await pullOfferUrlCache(householdScope);
+    const cachedBefore = data.get(scopedEnrolledKey);
+    await pullOfferUrlCache(householdScope);
+    expect(storageSet).toHaveBeenLastCalledWith({
+      [scopedRevisionKey]: expect.objectContaining({ revision: "rev-2" }),
+    });
+    await pullOfferUrlCache(householdScope);
+
+    expect(sentRevision(fetchMock, 2)).toBe("rev-2");
+    expect(data.get(scopedEnrolledKey)).toEqual(cachedBefore);
+  });
+
+  it("falls back to full pulls against servers without conditional refresh", async () => {
+    const fetchMock = respondWith(
+      { offers: [pulledOffer], offerRevision: "rev-1" },
+      { offers: [] },
+      { offers: [] },
+    );
+    const data = useMemoryStorage();
+
+    await pullOfferUrlCache(householdScope);
+    await pullOfferUrlCache(householdScope);
+    // The replaced caches no longer correspond to rev-1.
+    expect(data.has(scopedRevisionKey)).toBe(false);
+    expect(data.get(scopedEnrolledKey)).toEqual({});
+    await pullOfferUrlCache(householdScope);
+
+    expect(sentRevision(fetchMock, 1)).toBe("rev-1");
+    expect(sentRevision(fetchMock, 2)).toBe("initial");
+  });
+
+  it.each([
+    ["HTTP failure", "http-500"],
+    ["network failure", new Error("offline")],
+    ["unparseable JSON", "bad-json"],
+    ["a non-object body", ["offers"]],
+    ["offers that are not a list", { offers: "nope", offerRevision: "rev-9" }],
+    ["a body with neither offers nor unchanged", { offerRevision: "rev-9" }],
+    ["unchanged without a revision", { unchanged: true }],
+    ["unchanged with an invalid revision", { unchanged: true, offerRevision: "has space" }],
+  ])("keeps caches and revision on %s", async (_label, badReply) => {
+    const fetchMock = respondWith(
+      { offers: [pulledOffer], offerRevision: "rev-1" },
+      badReply,
+      { unchanged: true, offerRevision: "rev-1" },
+    );
+    const data = useMemoryStorage();
+    await pullOfferUrlCache(householdScope);
+    const snapshot = JSON.stringify([...data.entries()]);
+
+    await pullOfferUrlCache(householdScope);
+    expect(JSON.stringify([...data.entries()])).toBe(snapshot);
+    await pullOfferUrlCache(householdScope);
+
+    expect(sentRevision(fetchMock, 2)).toBe("rev-1");
+  });
+
+  it("ignores an unchanged reply to a request that held no revision", async () => {
+    respondWith({ unchanged: true, offerRevision: "rev-1" });
+    const data = useMemoryStorage({ [scopedEnrolledKey]: { "keep.com": [] } });
+
+    await pullOfferUrlCache(householdScope);
+
+    expect(storageSet).not.toHaveBeenCalled();
+    expect(data.get(scopedEnrolledKey)).toEqual({ "keep.com": [] });
+    expect(data.has(scopedRevisionKey)).toBe(false);
+  });
+
+  it.each([
+    ["too long", "r".repeat(513)],
+    ["the initial sentinel", "initial"],
+    ["containing whitespace", "rev 1"],
+    ["not a string", 42],
+  ])("stores offers but no revision when the server revision is %s", async (_label, offerRevision) => {
+    const fetchMock = respondWith({ offers: [pulledOffer], offerRevision });
+    const data = useMemoryStorage();
+
+    await pullOfferUrlCache(householdScope);
+    await pullOfferUrlCache(householdScope);
+
+    expect(data.get(scopedEnrolledKey)).toEqual({
+      "example.com": [expect.objectContaining({ merchantName: "Example" })],
+    });
+    expect(data.has(scopedRevisionKey)).toBe(false);
+    expect(sentRevision(fetchMock, 1)).toBe("initial");
+  });
+
+  it.each([
+    ["the enrolled cache is missing", (data: Map<string, unknown>) => data.delete(scopedEnrolledKey)],
+    ["the detected cache is missing", (data: Map<string, unknown>) => data.delete(scopedDetectedKey)],
+    ["a cache was edited locally", (data: Map<string, unknown>) => data.set(scopedDetectedKey, { "other.com": [] })],
+    ["the stored record is corrupt", (data: Map<string, unknown>) => data.set(scopedRevisionKey, { revision: "rev-1" })],
+  ])("requests a full pull when %s", async (_label, mutate) => {
+    const fetchMock = respondWith(
+      { offers: [pulledOffer], offerRevision: "rev-1" },
+      { offers: [pulledOffer], offerRevision: "rev-1" },
+    );
+    const data = useMemoryStorage();
+    await pullOfferUrlCache(householdScope);
+
+    mutate(data);
+    await pullOfferUrlCache(householdScope);
+
+    expect(sentRevision(fetchMock, 1)).toBe("initial");
+  });
+
+  it("does not reuse a revision across sign-ins or household contexts", async () => {
+    const fetchMock = respondWith({ offers: [], offerRevision: "rev-1" });
+    useMemoryStorage();
+    await pullOfferUrlCache(householdScope);
+
+    vi.mocked(getAuth).mockResolvedValue({
+      token: "another-token",
+      name: "Other",
+      email: "other@example.com",
+      signedInAt: "2026-07-29T12:00:00.000Z",
+    });
+    await pullOfferUrlCache(householdScope);
+    expect(sentRevision(fetchMock, 1)).toBe("initial");
+
+    const nextContext = { ...householdScope, contextRevision: "revision-2" };
+    vi.mocked(getCurrentHouseholdOperationScope).mockResolvedValue(nextContext);
+    await pullOfferUrlCache(nextContext);
+    expect(sentRevision(fetchMock, 2)).toBe("initial");
+  });
+
+  it("keeps each household member's revision separate", async () => {
+    const otherMember = { ...householdScope, memberId: "member-two" };
+    const fetchMock = respondWith(
+      { offers: [], offerRevision: "rev-primary" },
+      { offers: [], offerRevision: "rev-two" },
+      { unchanged: true, offerRevision: "rev-primary" },
+    );
+    useMemoryStorage();
+
+    await pullOfferUrlCache(householdScope);
+    vi.mocked(getCurrentHouseholdOperationScope).mockResolvedValue(otherMember);
+    await pullOfferUrlCache(otherMember);
+    vi.mocked(getCurrentHouseholdOperationScope).mockResolvedValue(householdScope);
+    await pullOfferUrlCache(householdScope);
+
+    expect(sentRevision(fetchMock, 1)).toBe("initial");
+    expect(sentRevision(fetchMock, 2)).toBe("rev-primary");
+  });
+
+  it("drops the revision when an offer save rewrites the cache locally", async () => {
+    respondWith({ offers: [pulledOffer], offerRevision: "rev-1" });
+    const data = useMemoryStorage();
+    await pullOfferUrlCache(householdScope);
+    expect(data.has(scopedRevisionKey)).toBe(true);
+
+    respondWith({});
+    await syncOffersToNextCard({ ...payload, offers: [{ ...payload.offers[0], merchantUrl: "https://new.example" }] });
+
+    expect(data.has(scopedRevisionKey)).toBe(false);
+    expect(data.get(scopedEnrolledKey)).toHaveProperty(["new.example"]);
+  });
+
+  it("does not adopt an unchanged reply when the caches changed mid-request", async () => {
+    let data = new Map<string, unknown>();
+    respondWith(
+      { offers: [pulledOffer], offerRevision: "rev-1" },
+      () => {
+        data.set(scopedEnrolledKey, { "edited.com": [] });
+        return { unchanged: true, offerRevision: "rev-2" };
+      },
+    );
+    data = useMemoryStorage();
+    await pullOfferUrlCache(householdScope);
+
+    await pullOfferUrlCache(householdScope);
+
+    expect(data.get(scopedRevisionKey)).toEqual(expect.objectContaining({ revision: "rev-1" }));
+    expect(data.get(scopedEnrolledKey)).toEqual({ "edited.com": [] });
+  });
+
+  it("discards a full reply when the household scope changed mid-request", async () => {
+    respondWith(() => {
+      vi.mocked(getCurrentHouseholdOperationScope).mockResolvedValue({
+        ...householdScope,
+        contextRevision: "revision-2",
+      });
+      return { offers: [pulledOffer], offerRevision: "rev-1" };
+    });
+    const data = useMemoryStorage();
+
+    await pullOfferUrlCache(householdScope);
+
+    expect(storageSet).not.toHaveBeenCalled();
+    expect(data.size).toBe(0);
+  });
+
+  it("removes a full reply written as the user signed out", async () => {
+    let generation = 0;
+    vi.mocked(getAuthGeneration).mockImplementation(() => generation);
+    respondWith({ offers: [pulledOffer], offerRevision: "rev-1" });
+    const data = useMemoryStorage();
+    storageSet.mockImplementation(async (items: Record<string, unknown>) => {
+      for (const [key, value] of Object.entries(items)) data.set(key, JSON.parse(JSON.stringify(value)));
+      generation += 1;
+    });
+
+    try {
+      await pullOfferUrlCache(householdScope);
+    } finally {
+      vi.mocked(getAuthGeneration).mockImplementation(() => 0);
+    }
+
+    expect(data.has(scopedEnrolledKey)).toBe(false);
+    expect(data.has(scopedDetectedKey)).toBe(false);
+    expect(data.has(scopedRevisionKey)).toBe(false);
+  });
+
+  it("coalesces callers that arrive while a pull is running into one follow-up pull", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const fetchMock = vi.fn(async (_url: string) => {
+      if (fetchMock.mock.calls.length === 1) await gate;
+      return { ok: true, json: async () => ({ offers: [], offerRevision: "rev-1" }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    useMemoryStorage();
+
+    const first = pullOfferUrlCache(householdScope);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const second = pullOfferUrlCache(householdScope);
+    const third = pullOfferUrlCache(householdScope);
+    expect(third).toBe(second);
+
+    release();
+    await Promise.all([first, second, third]);
+
+    // The follow-up started after the first finished, so it can send rev-1.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(new URL(String(fetchMock.mock.calls[1][0])).searchParams.get("offerRevision")).toBe("rev-1");
+  });
+
+  it("does not share a pull between different household members", async () => {
+    const fetchMock = respondWith({ offers: [] });
+    useMemoryStorage();
+    const otherMember = { ...householdScope, memberId: "member-two" };
+
+    const pulls = [pullOfferUrlCache(householdScope), pullOfferUrlCache(otherMember)];
+    expect(pulls[0]).not.toBe(pulls[1]);
+    await Promise.all(pulls);
+
+    // The non-selected member's pull runs its own scope check instead of sharing.
+    expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).searchParams.get("memberId")))
+      .toEqual(["member-primary"]);
   });
 });
 

@@ -408,6 +408,7 @@ async function applyHouseholdMemberSwitch(memberId: string) {
   await chrome.storage.local.remove([
     "offerUrlCache",
     "detectedOfferUrlCache",
+    "offerUrlCacheRevision",
   ]);
   if (!await rewardsCache.publish(read, [], null)) return {ok:false,error:"household_scope_changed"};
   await setSelectedHouseholdMember(member.id);
@@ -1276,7 +1277,7 @@ async function pullPrimaryOfferUrlCache() {
     !selectedMember.isPrimary &&
     !context.capabilities.memberOfferReads
   ) {
-    await chrome.storage.local.remove(["offerUrlCache", "detectedOfferUrlCache"]);
+    await chrome.storage.local.remove(["offerUrlCache", "detectedOfferUrlCache", "offerUrlCacheRevision"]);
     return;
   }
   return pullOfferUrlCache(await getCurrentHouseholdOperationScope());
