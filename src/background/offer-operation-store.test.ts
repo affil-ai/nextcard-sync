@@ -102,8 +102,6 @@ describe("background offer operation store", () => {
     await store.patch(first.state.runId, { saveStatus: "saved" });
 
     expect((await store.getSnapshot()).active?.runId).toBe(second.state.runId);
-    expect(await store.continueAfterEnrollmentCompletion(first.state.runId)).toBeNull();
-    expect((await store.getSnapshot()).active?.runId).toBe(second.state.runId);
   });
 
   it("interrupts an opening operation that never acquired a tab", async () => {
@@ -210,264 +208,31 @@ describe("background offer operation store", () => {
     expect(snapshot.history.chase?.saveStatus).toBe("saved");
   });
 
-  it("refreshes offer lists after a saved single-card enrollment", async () => {
+  it.each<OfferIssuer>(["chase", "amex", "citi"])("keeps %s results stable after a queued save and starts the next check empty", async (issuer) => {
     const store = createOfferOperationStore();
-    const started = await store.start("chase");
+    const { state } = await store.start(issuer);
     getTab.mockResolvedValue({ id: 42 });
-    await store.patch(started.state.runId, {
-      phase: "checking",
-      ownedTabId: 42,
-    });
-    await store.markReady(started.state.runId, [
-      {
-        key: "sapphire",
-        name: "Sapphire Reserve",
-        lastDigits: "6949",
-        availableCount: 104,
-        countStatus: "complete",
-      },
-      {
-        key: "freedom",
-        name: "Freedom",
-        lastDigits: "4055",
-        availableCount: 111,
-        countStatus: "complete",
-      },
-    ]);
-    await store.beginEnrollment(started.state.runId, ["sapphire"], 104);
-    await store.patchActiveRun("chase", started.state.runId, {
-      phase: "completed",
-      added: 104,
-      remaining: 0,
-      saveStatus: "saving",
-    });
-    await store.patch(started.state.runId, { saveStatus: "saved" });
-
-    const continued = await store.continueAfterEnrollmentCompletion(
-      started.state.runId,
-    );
-    expect(continued?.runId).not.toBe(started.state.runId);
-    expect(continued).toMatchObject({
-      phase: "checking",
-      ownedTabId: 42,
-      added: 104,
-      saveStatus: "saved",
-    });
-    expect(continued?.cards).toEqual([
-      expect.objectContaining({ key: "sapphire", availableCount: null, offers: null }),
-      expect.objectContaining({ key: "freedom", availableCount: null, offers: null }),
-    ]);
-    expect((await store.getSnapshot()).active?.runId).toBe(continued?.runId);
-  });
-
-  it("returns to the card picker while a save is queued, and records the retry on the refreshed check", async () => {
-    const store = createOfferOperationStore();
-    const started = await store.start("chase");
-    getTab.mockResolvedValue({ id: 42 });
-    await store.patch(started.state.runId, {
-      phase: "checking",
-      ownedTabId: 42,
-    });
-    await store.markReady(started.state.runId, [
-      {
-        key: "sapphire",
-        name: "Sapphire Reserve",
-        lastDigits: "6949",
-        availableCount: 81,
-        countStatus: "complete",
-      },
-      {
-        key: "freedom",
-        name: "Freedom",
-        lastDigits: "4055",
-        availableCount: 92,
-        countStatus: "complete",
-      },
-    ]);
-    await store.beginEnrollment(started.state.runId, ["sapphire"], 81);
-    await store.patchActiveRun("chase", started.state.runId, {
-      phase: "completed",
-      added: 81,
-      remaining: 0,
-      saveStatus: "queued_for_retry",
-    });
-
-    const continued = await store.continueAfterEnrollmentCompletion(
-      started.state.runId,
-    );
-
-    expect(continued).toMatchObject({
-      phase: "checking",
-      saveStatus: "queued_for_retry",
-      pendingSaveRunId: started.state.runId,
-      added: 81,
-    });
-    expect(continued?.runId).not.toBe(started.state.runId);
-
-    await store.resolveQueuedSave(started.state.runId, { saveStatus: "saved", saveError: null });
-    expect((await store.getSnapshot()).history.chase).toMatchObject({
-      runId: continued?.runId,
-      phase: "checking",
-      saveStatus: "saved",
-      pendingSaveRunId: null,
-    });
-  });
-
-  it("keeps a failed save on its completed run instead of refreshing", async () => {
-    const store = createOfferOperationStore();
-    const started = await store.start("chase");
-    getTab.mockResolvedValue({ id: 42 });
-    await store.patch(started.state.runId, { phase: "checking", ownedTabId: 42 });
-    await store.markReady(started.state.runId, [{
-      key: "sapphire",
-      name: "Sapphire Reserve",
-      lastDigits: "6949",
-      availableCount: 81,
-      countStatus: "complete",
+    await store.patch(state.runId, { phase: "checking", ownedTabId: 42 });
+    await store.markReady(state.runId, [{
+      key: "one", name: "My card", lastDigits: "1234", availableCount: 2,
+      countStatus: "complete", sharedOfferCount: 1,
     }]);
-    await store.beginEnrollment(started.state.runId, ["sapphire"], 81);
-    await store.patchActiveRun("chase", started.state.runId, {
-      phase: "completed",
-      added: 81,
-      remaining: 0,
-      saveStatus: "failed",
+    await store.beginEnrollment(state.runId, ["one"], 1);
+    await store.patchActiveRun(issuer, state.runId, {
+      phase: "completed", added: 1, remaining: 0, saveStatus: "queued_for_retry",
     });
-
-    expect(await store.continueAfterEnrollmentCompletion(started.state.runId)).toBeNull();
-    expect((await store.getSnapshot()).history.chase).toMatchObject({
-      runId: started.state.runId, phase: "completed", saveStatus: "failed",
+    await store.resolveQueuedSave(state.runId, { saveStatus: "saved", saveError: null });
+    const result = await store.getSnapshot();
+    expect(result.active).toBeNull();
+    expect(result.history[issuer]).toMatchObject({
+      phase: "completed", runId: state.runId, added: 1, ownedTabId: 42, saveStatus: "saved",
     });
-  });
-
-  it("refreshes card counts after a multi-card enrollment", async () => {
-    const store = createOfferOperationStore();
-    const started = await store.start("chase");
-    getTab.mockResolvedValue({ id: 42 });
-    await store.patch(started.state.runId, {
-      phase: "checking",
-      ownedTabId: 42,
-    });
-    await store.markReady(started.state.runId, [
-      {
-        key: "sapphire",
-        name: "Sapphire Reserve",
-        lastDigits: "6949",
-        availableCount: 81,
-        countStatus: "complete",
-      },
-      {
-        key: "freedom",
-        name: "Freedom",
-        lastDigits: "4055",
-        availableCount: 92,
-        countStatus: "complete",
-      },
-    ]);
-    await store.beginEnrollment(
-      started.state.runId,
-      ["sapphire", "freedom"],
-      173,
-    );
-    await store.patchActiveRun("chase", started.state.runId, {
-      phase: "completed",
-      added: 173,
-      remaining: 0,
-      saveStatus: "saved",
-    });
-
-    const continued = await store.continueAfterEnrollmentCompletion(
-      started.state.runId,
-    );
-
-    expect(continued?.phase).toBe("checking");
-    expect(continued?.cards).toEqual([
-      expect.objectContaining({ key: "sapphire", availableCount: null }),
-      expect.objectContaining({ key: "freedom", availableCount: null }),
-    ]);
-  });
-
-  it("refreshes every Amex card instead of reusing shared-offer counts", async () => {
-    const store = createOfferOperationStore();
-    const started = await store.start("amex");
-    getTab.mockResolvedValue({ id: 84 });
-    await store.patch(started.state.runId, {
-      phase: "checking",
-      ownedTabId: 84,
-    });
-    await store.markReady(started.state.runId, [
-      {
-        key: "platinum",
-        name: "Platinum",
-        lastDigits: "1001",
-        availableCount: 100,
-        countStatus: "complete",
-        sharedOfferCount: 80,
-      },
-      {
-        key: "gold",
-        name: "Gold",
-        lastDigits: "1002",
-        availableCount: 95,
-        countStatus: "complete",
-        sharedOfferCount: 80,
-      },
-    ]);
-    await store.beginEnrollment(started.state.runId, ["platinum"], 100);
-    await store.patchActiveRun("amex", started.state.runId, {
-      phase: "completed",
-      added: 100,
-      remaining: 0,
-      saveStatus: "saving",
-    });
-    await store.patch(started.state.runId, { saveStatus: "saved" });
-
-    const continued = await store.continueAfterEnrollmentCompletion(
-      started.state.runId,
-    );
-    expect(continued?.phase).toBe("checking");
-    expect(continued?.cards).toEqual([
-      expect.objectContaining({
-        key: "platinum",
-        availableCount: null,
-        countStatus: "unknown",
-        sharedOfferCount: null,
-      }),
-      expect.objectContaining({
-        key: "gold",
-        availableCount: null,
-        countStatus: "unknown",
-        sharedOfferCount: null,
-      }),
-    ]);
-
-    await store.markReady(continued!.runId, [
-      {
-        key: "platinum",
-        name: "Platinum",
-        lastDigits: "1001",
-        availableCount: 0,
-        countStatus: "complete",
-        sharedOfferCount: 0,
-      },
-      {
-        key: "gold",
-        name: "Gold",
-        lastDigits: "1002",
-        availableCount: 12,
-        countStatus: "complete",
-        sharedOfferCount: 0,
-      },
-    ]);
-    const refreshed = (await store.getSnapshot()).active;
-    expect(refreshed).toMatchObject({
-      phase: "ready_to_add",
-      added: 100,
-      saveStatus: "saved",
-    });
-    expect(refreshed?.cards[1]).toMatchObject({
-      key: "gold",
-      availableCount: 12,
-    });
+    expect(await store.beginEnrollment(state.runId, ["one"], 1)).toMatchObject({ ok: false });
+    const next = await store.start(issuer);
+    expect(next.state.runId).not.toBe(state.runId);
+    expect(next.state).toMatchObject({ phase: "opening", added: 0, cards: [], selectedCardKeys: [] });
+    expect(await store.resolveQueuedSave(state.runId, { saveStatus: "failed", saveError: "late" })).toBeNull();
+    expect((await store.getSnapshot()).active?.saveStatus).toBe("not_started");
   });
 
   it.each<OfferIssuer>(["amex", "chase"])("keeps %s active at its total until completion delivers the offers", async (issuer) => {

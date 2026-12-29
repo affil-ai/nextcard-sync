@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url":"https://www.hyatt.com/en-US/member/sign-in?returnUrl=https%3A%2F%2Fwww.hyatt.com%2Fprofile%2Fen-US%2Faccount-overview"}
 import { afterEach, expect, it, vi } from "vitest";
-import { showOverlay } from "../lib/overlay";
 
 vi.mock("../lib/overlay", () => ({ showOverlay: vi.fn(), updateOverlay: vi.fn(), updateOverlayProgress: vi.fn() }));
 vi.mock("../lib/login-state-monitor", async (importOriginal) => ({
@@ -10,7 +9,7 @@ vi.mock("../lib/login-state-monitor", async (importOriginal) => ({
 }));
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
-it("keeps sign-in interactive despite a saved extracting state and waits for real account content", async () => {
+it("leaves the overlay to the page controller and waits for real account content", async () => {
   vi.stubGlobal("chrome", { runtime: {
     onMessage: { addListener: vi.fn() },
     sendMessage: vi.fn((_message: unknown, reply?: (response: unknown) => void) => {
@@ -23,8 +22,7 @@ it("keeps sign-in interactive despite a saved extracting state and waits for rea
   });
   const { detectLoginState } = await import("./hyatt");
   expect(detectLoginState()).toBe("logged_out");
-  expect(showOverlay).toHaveBeenCalledWith("waiting_for_login", "hyatt");
-  expect(showOverlay).not.toHaveBeenCalledWith("extracting", "hyatt");
+  expect(chrome.runtime.sendMessage).not.toHaveBeenCalled();
   window.history.replaceState(null, "", "/profile/en-US/account-overview");
   document.body.innerHTML = '<main>Loading your account</main>';
   expect(detectLoginState()).toBe("unknown");

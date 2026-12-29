@@ -10,6 +10,7 @@ import {
   getHouseholdRewardsSummariesStorageKey,
   getHouseholdScopedStorageKey,
   householdProviderPushScopeIsCurrent,
+  matchesHouseholdConfirmation,
   isExtensionVersionSupported,
   parseHouseholdExtensionContext,
   refreshHouseholdContext,
@@ -494,4 +495,14 @@ describe("saved rewards removal scope",()=>{
     const spouse={...primary,memberId:"member-secondary",memberDisplayName:"Family member",memberLifecycleVersion:3};
     await expect(getRewardsArchiveScope(spouse)).resolves.toEqual(spouse);
   });
+});
+
+it("binds owner confirmation to the displayed operation and requires a separate conversion decision", () => {
+  const pending = { target: { operationId: "current" }, manualConversionRequired: false };
+  const confirm = { operationId: "current", correctProfile: false, manualConversionRequired: false };
+  expect(matchesHouseholdConfirmation(pending, confirm)).toBe(true);
+  expect(matchesHouseholdConfirmation(pending, { ...confirm, operationId: "previous" })).toBe(false);
+  const conversion = { ...pending, manualConversionRequired: true };
+  expect(matchesHouseholdConfirmation(conversion, confirm)).toBe(false);
+  expect(matchesHouseholdConfirmation(conversion, { ...confirm, manualConversionRequired: true })).toBe(true);
 });

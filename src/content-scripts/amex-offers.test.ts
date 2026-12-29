@@ -260,7 +260,11 @@ it("does not substitute another offer when a selected offer disappears", async (
 
 it.each([true, false])("imports the modern Amex listing without reconciling an unproven snapshot, enrolled offer returned: %s", async (includeEnrolled) => {
   const messages: Message[] = [];
-  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 403 }));
+  const dashboard = 'productsList,"INACTIVE0001",["^ ","description","Stale fallback","account_status",["Active"]],"INACTIVE0002",["^ ","description","Closed product","account_status",["Canceled"]]';
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+    ok: true, url: "https://global.americanexpress.com/dashboard",
+    text: async () => `window.__INITIAL_STATE__ = ${JSON.stringify(dashboard)};\n`,
+  }));
   vi.stubGlobal("chrome", {
     runtime: {
       lastError: undefined,
@@ -270,7 +274,14 @@ it.each([true, false])("imports the modern Amex listing without reconciling an u
       sendMessage: (message: Message, reply?: (value: unknown) => void) => {
         messages.push(message);
         if (message.type === "AMEX_OFFERS_READ_PRODUCTS") {
-          reply?.({ products: [{ accountNumberProxy: "card", description: "Example card", display_account_number: "12345" }] });
+          reply?.({ products: [
+            { accountNumberProxy: "INACTIVE0001", cardStatus: "Inactive" },
+            { accountNumberProxy: "INACTIVE0002", description: "Stale product" },
+            { accountNumberProxy: "card", description: "Example card", display_account_number: "12345" },
+            { id: "inactive", cardStatus: "Inactive" },
+            { id: "closed", account_status: ["Closed"] },
+            { id: "cancelled", status: "Cancelled" },
+          ] });
         }
         if (message.type === "AMEX_OFFERS_FETCH") {
           if (String(message.url).includes("ReadOffersHubPresentation")) {
@@ -302,6 +313,7 @@ it.each([true, false])("imports the modern Amex listing without reconciling an u
     receive?.({ type: "AMEX_OFFERS_DISCOVER", runId: "discovery" }, {}, resolve);
   });
   await expect(ready).resolves.toMatchObject({
+    cards: [{ id: "card", lastDigits: "12345" }],
     offerCounts: { card: 1 },
     offersByCard: { card: [{ id: "available" }] },
   });

@@ -8,7 +8,6 @@ import type {
 import {
   getOffersSetupCompletedStorageKey,
   getOffersSetupState,
-  isOffersSetupComplete,
 } from "./offers-setup";
 
 function operation(
@@ -39,65 +38,34 @@ function operation(
 }
 
 describe("getOffersSetupState", () => {
-  it("starts by asking the user to choose an issuer", () => {
-    expect(getOffersSetupState({ active: null, history: {} }, false).stage)
-      .toBe("choose_issuer");
+  it("only shows a review while its run is active", () => {
+    const ready = operation("chase", "ready_to_add");
+    const snapshot: OfferOperationSnapshot = { active: ready, history: { chase: ready } };
+    expect(getOffersSetupState(snapshot).stage).toBe("review_offers");
+    expect(getOffersSetupState({ ...snapshot, active: null }).stage).toBe("choose_issuer");
+    expect(getOffersSetupState({ active: null, history: {} }, "chase").stage).toBe("choose_issuer");
+    expect(getOffersSetupState({ active: operation("citi", "checking"), history: {} })).toMatchObject({
+      stage: "check_offers", issuer: "citi",
+    });
   });
 
-  it("moves through checking, reviewing, and the rewards handoff", () => {
-    const phases: Array<[OfferOperationPhase, string]> = [
-      ["checking", "check_offers"],
-      ["ready_to_add", "review_offers"],
-      ["adding", "review_offers"],
-      ["completed", "sync_rewards"],
-    ];
-
-    for (const [phase, expectedStage] of phases) {
-      const snapshot: OfferOperationSnapshot = {
-        active: operation("amex", phase),
-        history: {},
-      };
-      expect(getOffersSetupState(snapshot, false).stage).toBe(expectedStage);
+  it("finishes on a verified save without requiring rewards, and never calls a pending or empty run saved", () => {
+    const result = operation("chase", "completed");
+    const snapshot: OfferOperationSnapshot = { active: null, history: { chase: result } };
+    result.saveStatus = "saved";
+    expect(getOffersSetupState(snapshot).stage).toBe("result");
+    result.added = 1;
+    for (const status of ["saving", "queued_for_retry", "failed"] as const) {
+      result.saveStatus = status;
+      expect(getOffersSetupState(snapshot).stage).toBe("result");
     }
-  });
-
-  it("restores the most recently updated issuer from history", () => {
-    const snapshot: OfferOperationSnapshot = {
-      active: null,
-      history: {
-        chase: operation("chase", "failed", "2026-07-28T10:00:00.000Z"),
-        citi: operation("citi", "ready_to_add", "2026-07-28T11:00:00.000Z"),
-      },
-    };
-
-    expect(getOffersSetupState(snapshot, false)).toMatchObject({
-      stage: "review_offers",
-      issuer: "citi",
-    });
-  });
-
-  it("still guides Offers when Rewards was synced first", () => {
-    expect(getOffersSetupState({ active: null, history: {} }, true)).toMatchObject({
-      stage: "choose_issuer",
-      rewardsCompleted: true,
-    });
-  });
-
-  it("finishes after both an offer activation and rewards sync", () => {
-    const snapshot: OfferOperationSnapshot = {
-      active: null,
-      history: {
-        amex: operation("amex", "completed"),
-      },
-    };
-    expect(getOffersSetupState(snapshot, true).stage).toBe("complete");
-  });
-});
-
-describe("offers setup completion", () => {
-  it("keeps setup open while rewards are still the active fourth step", () => {
-    expect(isOffersSetupComplete("sync_rewards")).toBe(false);
-    expect(isOffersSetupComplete("complete")).toBe(true);
+    result.saveStatus = "saved";
+    expect(getOffersSetupState(snapshot).stage).toBe("complete");
+    const partial = { ...result, phase: "cancelled", cancelled: true, added: 9 } satisfies OfferOperationState;
+    snapshot.history.chase = partial;
+    expect(getOffersSetupState(snapshot).stage).toBe("complete");
+    partial.added = 0;
+    expect(getOffersSetupState(snapshot).stage).toBe("choose_issuer");
   });
 
   it("scopes completion to a normalized account identity", () => {

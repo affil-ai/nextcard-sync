@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mountDoorDashProvider } from "./doordash";
+import { getDisplayedRewardsMemberId } from "./state";
+vi.mock("./state", () => ({ getDisplayedRewardsMemberId: vi.fn(() => null) }));
 import { normalizeDoorDashReads } from "../providers/doordash";
 
 vi.mock("../lib/auth", () => ({
@@ -20,6 +22,7 @@ let tabUpdated:
   | ((id: number, change: chrome.tabs.TabChangeInfo) => void)
   | undefined;
 beforeEach(() => {
+  vi.mocked(getDisplayedRewardsMemberId).mockReturnValue(null);
   localValues = {};
   tabUpdated = undefined;
   getTab = vi.fn(async (id: number) => ({ id, status: "complete", url: "https://www.doordash.com/manage-subscription" }));
@@ -84,7 +87,9 @@ beforeEach(() => {
     runtime: { id: "test", sendMessage, onMessage: { addListener: vi.fn(), removeListener: vi.fn() } },
     storage: {
       local: {
-        get: vi.fn(async (key: string) => ({ [key]: localValues[key] })),
+        get: vi.fn(async (key: string | string[]) => Object.fromEntries(
+          (Array.isArray(key) ? key : [key]).map(name => [name, localValues[name]]),
+        )),
         set: vi.fn(async (values: Record<string, unknown>) => {
           Object.assign(localValues, values);
         }),
@@ -166,7 +171,7 @@ it("requires a card choice and only reports success after the backend acknowledg
   });
   save.click();
   await vi.waitFor(() =>
-    expect(document.body.textContent).toContain("Saved to nextcard"),
+    expect(document.querySelector(".provider-last-sync")?.textContent).toBe("Synced just now"),
   );
   expect(sendMessage).toHaveBeenCalledWith({
     type: "DOORDASH_TEST_SAVE",
@@ -210,7 +215,7 @@ it("reuses an existing account association on later syncs", async () => {
   await vi.waitFor(() => expect(button().disabled).toBe(false));
   button().click();
   await vi.waitFor(() =>
-    expect(document.body.textContent).toContain("Saved to nextcard"),
+    expect(document.querySelector(".provider-last-sync")?.textContent).toBe("Synced just now"),
   );
   expect(sendMessage).toHaveBeenCalledWith({
     type: "DOORDASH_TEST_SAVE",
@@ -273,8 +278,8 @@ it("clears the linked card summary when the household profile changes", async ()
   });
   mountDoorDashProvider();
   button().click();
-  await vi.waitFor(() => expect(document.body.textContent).toContain("Saved to nextcard"));
-  expect(document.getElementById("doorDashConnection")?.hidden).toBe(false);
+  await vi.waitFor(() => expect(document.querySelector(".provider-last-sync")?.textContent).toBe("Synced just now"));
+  expect(document.getElementById("doorDashConnection")?.hidden).toBe(true);
   document
     .getElementById("householdMemberSelect")
     ?.dispatchEvent(new Event("change"));
@@ -283,6 +288,32 @@ it("clears the linked card summary when the household profile changes", async ()
     document.querySelector(".doordash-provider-subtitle")?.textContent,
   ).toBe("Chase credits");
   expect(document.querySelector(".provider-last-sync")?.textContent).toBe("");
+});
+
+it("ignores an earlier profile's save response after switching household members", async () => {
+  let resolveSave: ((response: unknown) => void) | undefined;
+  const saveReply = new Promise((resolve) => { resolveSave = resolve; });
+  sendMessage.mockImplementation(async (request: { type: string }) => {
+    if (request.type === "DOORDASH_BENEFITS") return expectedReply();
+    if (request.type === "DOORDASH_TEST_CARDS") return {
+      ok: true, connectedUserCardId: "card-a",
+      cards: [{ userCardId: "card-a", name: "Old card", catalogName: "Chase Freedom", lastFourDigits: "1111" }],
+    };
+    if (request.type === "DOORDASH_TEST_SAVE") return saveReply;
+    return { ok: true, snapshot: eligibleSnapshot() };
+  });
+  mountDoorDashProvider();
+  button().click();
+  await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith({ type: "DOORDASH_TEST_SAVE", userCardId: "card-a" }));
+  document.getElementById("householdMemberSelect")?.dispatchEvent(new Event("change"));
+  resolveSave?.({ ok: true, saved: 1, snapshot: eligibleSnapshot() });
+  await saveReply;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(document.getElementById("doorDashConnection")?.hidden).toBe(true);
+  expect(document.body.textContent).not.toContain("Old card");
+  expect(document.getElementById("doorDashDashboard")).toBeNull();
+  expect(chrome.storage.local.set).not.toHaveBeenCalled();
+  expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "DOORDASH_USAGE_OPTIONS" }));
 });
 
 it("restores the saved provider summary only for the same Nextcard login and profile", async () => {
@@ -305,7 +336,7 @@ it("restores the saved provider summary only for the same Nextcard login and pro
     snapshot,
   };
   mountDoorDashProvider();
-  await vi.waitFor(() => expect(button().textContent).toBe("Refresh"));
+  await vi.waitFor(() => expect(button().textContent).toBe("Sync again"));
   expect(
     document.querySelector(".doordash-provider-subtitle")?.textContent,
   ).toBe("My connected card");
@@ -342,7 +373,7 @@ it("opens the selected account's DashPass page before reading benefits", async (
     active: true,
   });
   expect(document.querySelector('label[for="doorDashCard"]')?.textContent).toBe(
-    "nextcard card",
+    "Linked card in nextcard",
   );
 });
 it("creates a DashPass tab when DoorDash is not already open", async () => {
@@ -458,7 +489,7 @@ it("shows automatically saved inferred usage after the sync acknowledgement", as
   mountDoorDashProvider();
   button().click();
   await vi.waitFor(() =>
-    expect(document.body.textContent).toContain("✓ Used"),
+    expect(document.body.textContent).toContain("Likely used"),
   );
   const cards = document.querySelector("#doorDashCard");
   if (!(cards instanceof HTMLSelectElement))
@@ -642,9 +673,20 @@ it("blocks a mismatched linked card instead of automatically saving the Freedom 
   expect(document.getElementById("doorDashCardMismatch")?.hidden).toBe(true);
 });
 
-it("shows cards without an automatic match and offers card management", async () => {
+it("offers profile or card management without rechecking DoorDash or changing accounts on a mismatch", async () => {
+  const picker = document.getElementById("householdMemberSelect");
+  if (!(picker instanceof HTMLSelectElement)) throw new Error("Missing household picker");
+  const menu = document.createElement("details");
+  menu.className = "user-menu";
+  picker.before(menu);
+  menu.append(picker);
+  picker.add(new Option("Alex", "a"));
+  picker.add(new Option("Jordan", "b"));
+  const showPicker = vi.fn();
+  Object.defineProperty(picker, "showPicker", { value: showPicker });
   sendMessage.mockImplementation(async (message: { type: string }) =>
-    message.type === "DOORDASH_TEST_CARDS"
+    message.type === "DOORDASH_BENEFITS" ? { ok: true, benefits: [] }
+    : message.type === "DOORDASH_TEST_CARDS"
       ? {
           ok: true,
           cards: [
@@ -667,8 +709,24 @@ it("shows cards without an automatic match and offers card management", async ()
   mountDoorDashProvider();
   button().click();
   await vi.waitFor(() =>
-    expect(document.body.textContent).toContain("Choose your linked card."),
+    expect(document.body.textContent).toContain("No matching card in this profile."),
   );
+  expect(document.getElementById("doorDashCard")?.hidden).toBe(true);
+  expect(document.getElementById("doorDashSave")?.hidden).toBe(true);
+  expect(document.querySelector<HTMLElement>(".doordash-benefits")?.hidden).toBe(true);
+  const tile = document.querySelector<HTMLButtonElement>('button[aria-controls="doorDashConnection"]');
+  tile?.click();
+  expect(document.getElementById("doorDashConnection")?.hidden).toBe(true);
+  tile?.click();
+  expect(document.getElementById("doorDashConnection")?.hidden).toBe(false);
+  expect(chrome.tabs.update).toHaveBeenCalledTimes(1);
+  const switchProfile = Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "Switch profile");
+  expect(switchProfile?.hidden).toBe(false);
+  switchProfile?.click();
+  expect(menu.open).toBe(true);
+  expect(document.activeElement).toBe(picker);
+  expect(showPicker).toHaveBeenCalledOnce();
+  expect(picker.value).toBe("a");
   const cards = document.querySelector("#doorDashCard");
   const save = document.querySelector("#doorDashSave");
   if (
@@ -683,8 +741,13 @@ it("shows cards without an automatic match and offers card management", async ()
   expect(document.getElementById("doorDashCardMismatch")?.textContent).toContain("Update it in nextcard");
   const manage = Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "Manage cards");
   manage?.click();
+  await vi.waitFor(() => expect(chrome.tabs.create).toHaveBeenCalledOnce());
   expect(chrome.tabs.create).toHaveBeenCalledWith({ url: "https://nextcard.com/dashboard/cards", active: true });
   expect(save.disabled).toBe(true);
+  picker.value = "b";
+  picker.dispatchEvent(new Event("change"));
+  expect(switchProfile?.hidden).toBe(true);
+  expect(document.getElementById("doorDashConnection")?.hidden).toBe(true);
   expect(
     sendMessage.mock.calls.some(
       ([message]) => message.type === "DOORDASH_TEST_SAVE",
@@ -711,11 +774,13 @@ it("does not trust display names when the backend has not supplied catalog ident
   button().click();
   await vi.waitFor(() =>
     expect(document.body.textContent).toContain(
-      "Choose your linked card.",
+      "No matching card in this profile.",
     ),
   );
   const save = document.querySelector("#doorDashSave");
   expect(save instanceof HTMLButtonElement && save.disabled).toBe(true);
+  expect(Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "Switch profile")?.hidden).toBe(true);
+  expect(document.querySelector<HTMLElement>(".doordash-benefits")?.hidden).toBe(false);
 });
 
 
@@ -738,7 +803,7 @@ it.each([
     return { ok: true, snapshot: eligibleSnapshot() };
   });
   mountDoorDashProvider(); button().click();
-  await vi.waitFor(() => expect(document.getElementById("doorDashCreditRows")?.textContent).toContain(availability === "available" ? "○ Available" : maxUses === 1 ? "○ Usage unknown" : "Availability could not be confirmed."));
+  await vi.waitFor(() => expect(document.getElementById("doorDashCreditRows")?.textContent).toContain(availability === "available" ? "Available" : maxUses === 1 ? "Usage unknown" : "Availability could not be confirmed."));
   const actions = document.getElementById("doorDashCreditRows")?.querySelectorAll("button");
   expect(actions?.length).toBe(manualAction ? 1 : 0);
   if (manualAction) expect(actions?.[0]?.textContent).toBe("Mark as used");
@@ -753,8 +818,8 @@ it("checks a missing single-use credit before wallet linkage and identifies it a
   mountDoorDashProvider(); button().click();
   await vi.waitFor(() => expect(document.getElementById("doorDashCreditRows")?.textContent).toContain("$10"));
   expect(document.getElementById("doorDashCreditRows")?.textContent).toContain("Q4 2026");
-  expect(document.getElementById("doorDashCreditRows")?.textContent).toContain("✓ Used");
-  expect(document.querySelectorAll('.doordash-credit-use[data-used="true"]').length).toBe(1);
+  expect(document.getElementById("doorDashCreditRows")?.textContent).toContain("Likely used");
+  expect(document.querySelectorAll('.doordash-credit-use[data-used="true"]').length).toBe(0);
   expect(document.querySelector('.doordash-credit-use')?.getAttribute("data-source")).toBe("inferred");
   expect(document.querySelector('.doordash-credit-use')?.getAttribute("title")).toContain("not a recorded redemption");
   expect(document.body.textContent).not.toContain("No grocery or retail promo available");
@@ -787,7 +852,7 @@ it("starts connecting from one click on the compact benefit tile", async () => {
   await vi.waitFor(() => expect(document.getElementById("doorDashConnection")?.hidden).toBe(false));
 });
 
-it("restores each household member's own DoorDash connection when switching profiles", async () => {
+function setupHousehold() {
   const members = [
     { id: "member-a", displayName: "A", isPrimary: true, lifecycleVersion: 1 },
     { id: "member-b", displayName: "B", isPrimary: false, lifecycleVersion: 1 },
@@ -797,6 +862,85 @@ it("restores each household member's own DoorDash connection when switching prof
     accountScopeId: "household", contextRevision: "revision", primaryMemberId: "member-a", householdActivated: true,
     capabilities: { householdReads: true, householdWrites: true }, members,
   };
+  localValues.nextcard_household_selected_member_v2 = "member-a";
+  const picker = document.querySelector("#householdMemberSelect");
+  if (!(picker instanceof HTMLSelectElement)) throw new Error("Missing household picker");
+  for (const member of members) picker.add(new Option(member.displayName, member.id));
+  return { members, picker };
+}
+
+it("offers the previous profile before card selection even when both have the same card type", async () => {
+  const { picker } = setupHousehold();
+  const change = vi.fn();
+  picker.addEventListener("change", change);
+  const scopeKey = JSON.stringify(["login-a", "household", "member-b", 1]);
+  localValues[`nextcard_doordash_provider_view_v2::${scopeKey}`] = {
+    scopeKey, cardLabel: "Other private card", snapshot: eligibleSnapshot(),
+  };
+  mountDoorDashProvider();
+  button().click();
+  const choice = document.querySelector(".doordash-profile-choice");
+  await vi.waitFor(() => expect(choice?.textContent).toContain("Switch to B"));
+  expect(change).not.toHaveBeenCalled();
+  expect(document.body.textContent).not.toContain("Other private card");
+  expect(document.querySelector("#doorDashCard")?.closest("[hidden]")).not.toBeNull();
+  expect(document.querySelector("#doorDashCreditRows")?.closest("[hidden]")).not.toBeNull();
+  choice?.querySelector<HTMLButtonElement>(".tool-link-btn")?.click();
+  expect(change).not.toHaveBeenCalled();
+  expect(picker.value).toBe("member-a");
+  button().click();
+  await vi.waitFor(() => expect(choice?.textContent).toContain("Switch to B"));
+  choice?.querySelector<HTMLButtonElement>(".sync-btn")?.click();
+  expect(change).toHaveBeenCalledOnce();
+  expect(picker.value).toBe("member-b");
+  expect(document.getElementById("doorDashConnection")?.hidden).toBe(true);
+  expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "DOORDASH_TEST_SAVE" }));
+  expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "DOORDASH_USAGE_CONFIRM" }));
+});
+
+it.each([
+  ["login-b", "household", 1, "account-a"],
+  ["login-a", "other-household", 1, "account-a"],
+  ["login-a", "household", 2, "account-a"],
+  ["login-a", "household", 1, "account-b"],
+])("ignores previous syncs outside the same login, household, member lifecycle or subscription (%s, %s, %s, %s)", async (login, household, lifecycle, accountKey) => {
+  setupHousehold();
+  const scopeKey = JSON.stringify([login, household, "member-b", lifecycle]);
+  localValues[`nextcard_doordash_provider_view_v2::${scopeKey}`] = {
+    scopeKey, cardLabel: "Other private card", snapshot: { ...eligibleSnapshot(), accountKey },
+  };
+  mountDoorDashProvider();
+  button().click();
+  await vi.waitFor(() => expect(document.querySelectorAll("#doorDashCard option")).toHaveLength(2));
+  expect(document.querySelector(".doordash-profile-choice")?.textContent).toBe("");
+  expect(document.querySelector(".doordash-card-actions")?.textContent).toContain("Switch profile");
+});
+
+it("shows safe recovery when the server rejects a connection without a local profile hint", async () => {
+  const { picker } = setupHousehold();
+  mountDoorDashProvider();
+  button().click();
+  const cards = document.querySelector("#doorDashCard");
+  const save = document.querySelector("#doorDashSave");
+  if (!(cards instanceof HTMLSelectElement) || !(save instanceof HTMLButtonElement)) throw new Error("Missing controls");
+  await vi.waitFor(() => expect(cards.options.length).toBe(2));
+  cards.value = "card-a";
+  cards.dispatchEvent(new Event("change"));
+  await vi.waitFor(() => expect(save.disabled).toBe(false));
+  sendMessage.mockResolvedValueOnce({
+    ok: false, code: "account_already_connected", error: "This login is linked to a different card.",
+  });
+  save.click();
+  await vi.waitFor(() => expect(document.getElementById("doorDashStatus")?.textContent).toContain("different card"));
+  expect(save.hidden).toBe(true);
+  expect(document.querySelector("#doorDashCreditRows")?.closest("[hidden]")).not.toBeNull();
+  expect(picker.value).toBe("member-a");
+  expect(chrome.storage.local.set).not.toHaveBeenCalled();
+  expect(document.getElementById("doorDashDashboard")).toBeNull();
+});
+
+it("restores each household member's own DoorDash connection when switching profiles", async () => {
+  const { members } = setupHousehold();
   for (const member of members) {
     const scopeKey = JSON.stringify(["login-a", "household", member.id, 1]);
     localValues[`nextcard_doordash_provider_view_v2::${scopeKey}`] = {
@@ -804,7 +948,6 @@ it("restores each household member's own DoorDash connection when switching prof
       snapshot: { ...eligibleSnapshot(), accountKey: `doordash-${member.id}` },
     };
   }
-  localValues.nextcard_household_selected_member_v2 = "member-a";
   mountDoorDashProvider();
   await vi.waitFor(() => expect(document.querySelector(".doordash-provider-subtitle")?.textContent).toBe("A's card"));
   const changed = vi.mocked(chrome.storage.onChanged.addListener).mock.calls[0]?.[0];
@@ -843,11 +986,11 @@ it("waits through DoorDash sign-in and resumes without a second Connect click", 
 
 
 it.each([
-  { availability: "available", recordedUses: 0, message: "1 or 2 credits remaining", used: 0 },
+  { availability: "available", recordedUses: 0, message: "1 to 2 credits remaining", used: 0 },
   { availability: "available", recordedUses: 1, message: "1 credit remaining", used: 1 },
   { availability: "available", recordedUses: 2, message: "All 2 credits marked as used.", used: 2 },
-  { availability: "likely_used", recordedUses: 0, message: "2 of 2 credits used.", used: 2 },
-  { availability: "likely_used", recordedUses: 1, message: "2 of 2 credits used.", used: 2 },
+  { availability: "likely_used", recordedUses: 0, message: "Check your orders to confirm usage.", used: 0 },
+  { availability: "likely_used", recordedUses: 1, message: "Check your orders to confirm usage.", used: 1 },
   { availability: "unknown", recordedUses: 0, message: "Availability could not be confirmed.", used: 0 },
 ] satisfies { availability: "available" | "likely_used" | "unknown"; recordedUses: number; message: string; used: number }[])("groups the two credits with $recordedUses recorded and availability=$availability", async ({ availability, recordedUses, message, used }) => {
   sendMessage.mockImplementation(async (request: { type: string }) => {
@@ -864,10 +1007,9 @@ it.each([
   expect(rows?.textContent).toContain("2 × $10 credits");
   expect(rows?.textContent).not.toContain("Usage unknown");
   expect(rows?.querySelectorAll('.doordash-credit-use[data-used="true"]').length).toBe(used);
-  expect(rows?.querySelectorAll('.doordash-credit-use[data-used="false"]').length).toBe(0);
-  if (availability === "available" && recordedUses < 2) {
-    expect(rows?.querySelector(".doordash-credit-status")?.textContent).toBe("○ Available");
-  } else expect(rows?.querySelector(".doordash-credit-status")).toBeNull();
+  expect(rows?.querySelectorAll(".doordash-credit-use")).toHaveLength(2);
+  expect(rows?.querySelectorAll('[data-source="available"]')).toHaveLength(availability === "available" && recordedUses < 2 ? 1 : 0);
+  expect(rows?.querySelectorAll('[data-source="inferred"]')).toHaveLength(availability === "likely_used" ? 2 - recordedUses : 0);
   expect(rows?.textContent).not.toContain("At least 1");
   expect(rows?.querySelectorAll("button").length).toBe(recordedUses < 2 && availability === "unknown" ? 1 : 0);
 });
@@ -893,8 +1035,99 @@ it("anchors results after user-initiated checks and saves", async () => {
   scrollIntoView.mockClear();
   sendMessage.mockResolvedValueOnce({ ok: true, saved: 1, snapshot: eligibleSnapshot() });
   save.click();
-  await vi.waitFor(() => expect(document.body.textContent).toContain("Saved to nextcard"));
-  await vi.waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+  await vi.waitFor(() => expect(document.querySelector(".provider-last-sync")?.textContent).toBe("Synced just now"));
+  await vi.waitFor(() => expect(document.getElementById("doorDashCreditRows")?.textContent).toContain("DoorDash grocery"));
+  expect(scrollIntoView).toHaveBeenCalled();
+  expect(document.getElementById("doorDashConnection")?.hidden).toBe(true);
+  expect(button().textContent).toBe("Sync again");
+  expect(button().closest("[hidden]")).toBeNull();
+  const dashboard = document.getElementById("doorDashDashboard");
+  expect(dashboard?.textContent).toContain("View in nextcard");
+  expect(dashboard?.closest("[hidden]")).toBeNull();
+  const before = sendMessage.mock.calls.length;
+  document.querySelector<HTMLButtonElement>(".doordash-provider-header")?.click();
   expect(document.getElementById("doorDashConnection")?.hidden).toBe(false);
-  expect(document.getElementById("doorDashCreditRows")?.textContent).not.toBe("Loading credits…");
+  expect(document.getElementById("doorDashCreditRows")?.textContent).toContain("DoorDash grocery");
+  expect(sendMessage).toHaveBeenCalledTimes(before);
+});
+
+it("shows each linked order's recorded savings without offering a count-based write", async () => {
+  sendMessage.mockImplementation(async (request: { type: string }) => {
+    if (request.type === "DOORDASH_BENEFITS") return { ok: true, benefits: [] };
+    if (request.type === "DOORDASH_TEST_CARDS") return {
+      ok: true, connectedUserCardId: "card-a",
+      cards: [{ userCardId: "card-a", name: "Card", catalogName: "Chase Freedom", lastFourDigits: "1234" }],
+    };
+    if (request.type === "DOORDASH_TEST_SAVE") return { ok: true, saved: 1, snapshot: eligibleSnapshot() };
+    if (request.type === "DOORDASH_USAGE_OPTIONS") return {
+      ok: true, options: [], itemizedCredits: [{
+        ...expectedReply("available", 2).benefits[0],
+        individualUseSavings: [7.5, null], recordedAmount: 7.5,
+      }],
+    };
+    return { ok: true, snapshot: eligibleSnapshot() };
+  });
+  mountDoorDashProvider();
+  button().click();
+  await vi.waitFor(() => expect(document.querySelector(".doordash-credit-use strong")?.textContent).toBe("$7.50 saved"));
+  expect(document.querySelector(".doordash-membership")?.textContent).toBe("");
+  expect(document.querySelector(".doordash-provider-subtitle")?.textContent).toContain("1234");
+  const rows = document.getElementById("doorDashCreditRows");
+  expect(rows?.querySelector(".doordash-credit-use span")?.textContent).toBe("Credit 1 · up to $10");
+  expect(rows?.querySelector(".doordash-credit-use + .doordash-credit-use span")?.textContent).toBe("Credit 2 · up to $10");
+  expect(rows?.querySelector(".doordash-credit-use + .doordash-credit-use strong")?.textContent).toBe("No use recorded");
+  expect(rows?.querySelectorAll("button")).toHaveLength(0);
+  expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "DOORDASH_USAGE_CONFIRM" }));
+});
+
+it("keeps observed promos distinct from recorded credit usage when the server omits per-order savings", async () => {
+  const snapshot = { ...eligibleSnapshot(), campaigns: [{
+    campaignId: "promo", title: "$10 off groceries", descriptions: ["Use at checkout"],
+    frequency: "quarterly", allowance: 2, remainingUses: null, availability: "offered", sources: ["placements:wallet"],
+  }] };
+  sendMessage.mockImplementation(async (request: { type: string }) => {
+    if (request.type === "DOORDASH_BENEFITS") return { ok: true, benefits: [] };
+    if (request.type === "DOORDASH_TEST_CARDS") return {
+      ok: true, connectedUserCardId: "card-a",
+      cards: [{ userCardId: "card-a", name: "Card", catalogName: "Chase Freedom", lastFourDigits: "5678" }],
+    };
+    if (request.type === "DOORDASH_USAGE_OPTIONS") return { ok: true, options: [
+      { cardCreditId: "credit", label: "Promo", periodStart: "2026-10-01", periodEnd: "2026-12-31",
+        amountPerUse: 15, maxUses: 1, recordedUses: 1, availability: "likely_used" },
+    ] };
+    return { ok: true, saved: 1, snapshot };
+  });
+  mountDoorDashProvider();
+  button().click();
+  await vi.waitFor(() => expect(document.querySelector(".doordash-promos")?.textContent).toContain("$10 off groceries"));
+  expect(document.querySelector(".doordash-promos")?.textContent).not.toContain("Used");
+  expect(document.querySelector(".doordash-credit-row")?.textContent).toContain("$15");
+  expect(document.querySelectorAll('[data-source="recorded"]')).toHaveLength(1);
+  expect(document.querySelector(".doordash-promos button")).toBeNull();
+  expect(document.getElementById("doorDashCreditRows")?.textContent).toContain("Per-order savings aren’t available");
+  vi.mocked(getDisplayedRewardsMemberId).mockReturnValue("member-2");
+  document.getElementById("doorDashDashboard")?.click();
+  await vi.waitFor(() => expect(chrome.tabs.create).toHaveBeenCalledOnce());
+  expect(chrome.tabs.create).toHaveBeenCalledWith({
+    url: "https://nextcard.com/dashboard/credits?member=member-2&q=DoorDash", active: true,
+  });
+});
+
+it("discards a credit lookup that returns after changing household profiles", async () => {
+  let resolveCredits: ((response: unknown) => void) | undefined;
+  const credits = new Promise((resolve) => { resolveCredits = resolve; });
+  sendMessage.mockImplementation(async (request: { type: string }) =>
+    request.type === "DOORDASH_BENEFITS" ? credits : { ok: true, snapshot: eligibleSnapshot() });
+  mountDoorDashProvider();
+  button().click();
+  await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith({ type: "DOORDASH_BENEFITS" }));
+  document.getElementById("householdMemberSelect")?.dispatchEvent(new Event("change"));
+  resolveCredits?.(expectedReply("available", 2));
+  await credits;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(document.getElementById("doorDashConnection")?.hidden).toBe(true);
+  expect(document.querySelector(".doordash-membership")?.textContent).toBe("");
+  expect(document.querySelector(".doordash-credit-row")).toBeNull();
+  expect(button().disabled).toBe(false);
+  expect(sendMessage).not.toHaveBeenCalledWith({ type: "DOORDASH_TEST_CARDS" });
 });

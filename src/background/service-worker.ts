@@ -35,6 +35,8 @@ import {
 } from "../lib/sync-to-nextcard";
 import {
   createHouseholdSyncTarget,
+  type HouseholdConfirmationRequest,
+  matchesHouseholdConfirmation,
   getRewardsArchiveScope,
   getCurrentHouseholdMemberScope,
   getCurrentHouseholdOperationScope,
@@ -50,7 +52,7 @@ import {
   type HouseholdSyncTarget,
 } from "../lib/household-context";
 import { normalizeRewardsSummaries, REWARDS_SUMMARIES_STORAGE_KEY } from "../lib/rewards-summary";
-import { syncOffersToNextCard, syncDetectedOffersToNextCard, retryPendingOfferSyncs, pullOfferUrlCache } from "../lib/sync-offers-to-nextcard";
+import { syncOffersToNextCard, syncDetectedOffersToNextCard, retryPendingOfferSyncs, pullOfferUrlCache, readOfferCounts } from "../lib/sync-offers-to-nextcard";
 import type { OfferSyncPayload, DetectedOfferSyncPayload } from "../lib/sync-offers-to-nextcard";
 import { retryPendingOfferActivationCompletions } from "../lib/offer-activation-usage";
 import { isOfferIssuer, offerOperationScopeMatches } from "../lib/offer-operation";
@@ -81,6 +83,7 @@ import { createOfferOperationStore } from "./offer-operation-store";
 import { offerOperationAnalyticsEvent } from "./offer-operation-analytics";
 import { providerSyncAnalyticsEvent } from "./provider-sync-analytics";
 import { createOfferOperationCoordinator } from "./offer-operation-coordinator";
+import { canSkipTravelStep } from "../lib/travel-sync";
 import { createTravelSyncCoordinator } from "./travel-sync-coordinator";
 
 const VERIFY_INTERVAL_MS = 5 * 60 * 1000;
@@ -395,6 +398,7 @@ async function applyHouseholdMemberSwitch(memberId: string) {
   if (!context || !member) return { ok: false, error: "member_unavailable" };
   await clearInjectedOfferAlerts();
   await travelSyncCoordinator.cancel();
+  await travelSyncCoordinator.resetResult();
   for (const providerKey of Object.keys(stateStore.states)) {
     if (!stateStore.isProviderId(providerKey)) continue;
     const providerId = providerKey;
@@ -432,21 +436,19 @@ async function applyHouseholdMemberSwitch(memberId: string) {
   return { ok: true };
 }
 
-async function cancelPendingHouseholdSync() {
+async function cancelPendingHouseholdSync(expectedProvider?: ProviderId, expectedOperationId?: string) {
   const stored = await chrome.storage.local.get(
     PENDING_HOUSEHOLD_CONFIRMATION_KEY,
   );
   const pending = stored[PENDING_HOUSEHOLD_CONFIRMATION_KEY];
-  if (
-    typeof pending === "object"
-    && pending !== null
-    && "target" in pending
-    && typeof pending.target === "object"
-    && pending.target !== null
-    && "provider" in pending.target
-    && stateStore.isProviderId(pending.target.provider)
-  ) {
-    stateStore.updateProvider(pending.target.provider, {
+  const target = pending && typeof pending === "object" && "target" in pending
+    && pending.target && typeof pending.target === "object" ? pending.target : null;
+  if (expectedOperationId && (!target || !("operationId" in target)
+      || target.operationId !== expectedOperationId)) return { ok: false };
+  if (expectedProvider && (!target || !("provider" in target)
+      || target.provider !== expectedProvider)) return { ok: false };
+  if (target && "provider" in target && stateStore.isProviderId(target.provider)) {
+    stateStore.updateProvider(target.provider, {
       status: "idle",
       error: null,
       backendSyncStatus: null,
@@ -454,7 +456,7 @@ async function cancelPendingHouseholdSync() {
       pendingBackendPush: false,
       syncTarget: null,
     });
-    activeHouseholdTargets.delete(pending.target.provider);
+    activeHouseholdTargets.delete(target.provider);
   }
   await chrome.storage.local.remove(PENDING_HOUSEHOLD_CONFIRMATION_KEY);
   return { ok: true };
@@ -462,11 +464,14 @@ async function cancelPendingHouseholdSync() {
 
 let householdConfirmationInFlight: Promise<{ ok: boolean; error?: string }> | null = null;
 
-async function confirmPendingHouseholdSync(correction?: { operationId: string }) {
+async function confirmPendingHouseholdSync(request: HouseholdConfirmationRequest) {
   const stored = await chrome.storage.local.get(
     PENDING_HOUSEHOLD_CONFIRMATION_KEY,
   );
   const pending = stored[PENDING_HOUSEHOLD_CONFIRMATION_KEY];
+  if (!matchesHouseholdConfirmation(pending, request)) {
+    return { ok: false, error: "This confirmation changed. Check the current account and try again." };
+  }
   if (
     typeof pending !== "object"
     || pending === null
@@ -506,9 +511,8 @@ async function confirmPendingHouseholdSync(correction?: { operationId: string })
   if (!await createHouseholdSyncTarget(target.provider, target)) {
     return { ok: false, error: "household_scope_changed" };
   }
-  if (correction) {
-    if (correction.operationId !== target.operationId ||
-        !("collisionMemberId" in pending) || typeof pending.collisionMemberId !== "string" ||
+  if (request.correctProfile) {
+    if (!("collisionMemberId" in pending) || typeof pending.collisionMemberId !== "string" ||
         !("collisionMemberLifecycleVersion" in pending) || typeof pending.collisionMemberLifecycleVersion !== "number" ||
         !("correctionDeleteOperationId" in pending) || typeof pending.correctionDeleteOperationId !== "string") {
       return { ok: false, error: "Scan again to review the profile correction." };
@@ -537,7 +541,9 @@ async function confirmPendingHouseholdSync(correction?: { operationId: string })
     await chrome.storage.local.set({
       [PENDING_HOUSEHOLD_CONFIRMATION_KEY]: { target: currentTarget, data: validated.data },
     });
-    return confirmPendingHouseholdSync();
+    return confirmPendingHouseholdSync({
+      operationId: currentTarget.operationId, correctProfile: false, manualConversionRequired: false,
+    });
   }
   if (
     "collisionMemberId" in pending
@@ -1202,6 +1208,7 @@ async function startProviderForTravelSync(providerId: ProviderId) {
   const status = stateStore.states[providerId].status;
   if (
     stateStore.getRun(providerId)
+    || status === "awaiting_confirmation"
     || status === "detecting_login"
     || status === "waiting_for_login"
     || status === "extracting"
@@ -1222,7 +1229,7 @@ async function startProviderForTravelSync(providerId: ProviderId) {
   return stateStore.waitForSyncStart(providerId);
 }
 
-async function waitForTravelProviderCompletion(providerId: ProviderId) {
+async function waitForTravelProviderCompletion(providerId: ProviderId, stopped: () => boolean) {
   while (true) {
     const state = stateStore.states[providerId];
     const active = state.status === "detecting_login"
@@ -1231,6 +1238,7 @@ async function waitForTravelProviderCompletion(providerId: ProviderId) {
       || state.status === "awaiting_confirmation";
     if (!active) {
       return {
+        skipped: state.status === "idle" || (state.status === "cancelled" && !state.error),
         succeeded:
           state.status === "done"
           && state.pendingBackendPush !== true
@@ -1238,6 +1246,11 @@ async function waitForTravelProviderCompletion(providerId: ProviderId) {
           && state.backendSyncStatus !== "blocked"
           && state.backendSyncStatus !== "failed",
       };
+    }
+    // Stop waiting even if a different pending confirmation replaced this
+    // one. Do not touch that confirmation or interrupt an acknowledged write.
+    if (stopped() && (state.status === "awaiting_confirmation" || canSkipTravelStep(state))) {
+      return { succeeded: false, skipped: true };
     }
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
@@ -1247,6 +1260,8 @@ const travelSyncCoordinator = createTravelSyncCoordinator({
   storage: chrome.storage.local,
   isProviderId: stateStore.isProviderId,
   prepareProvider: async (providerId, scope) => {
+    // Resuming an existing batch must leave the account confirmation intact.
+    if (stateStore.states[providerId].status === "awaiting_confirmation") return true;
     try {
       await prepareHouseholdSyncTarget(providerId, scope ?? undefined);
       return true;
@@ -1259,8 +1274,14 @@ const travelSyncCoordinator = createTravelSyncCoordinator({
   },
   startProvider: startProviderForTravelSync,
   waitForCompletion: waitForTravelProviderCompletion,
-  cancelProvider: (providerId) => cancelRun(providerId),
-  getCurrentScope: getCurrentHouseholdOperationScope,
+  cancelProvider: async (providerId) => {
+    if (stateStore.states[providerId].status === "awaiting_confirmation") {
+      await cancelPendingHouseholdSync(providerId, stateStore.states[providerId].syncTarget?.operationId);
+    } else if (stateStore.getRun(providerId) && canSkipTravelStep(stateStore.states[providerId])) {
+      await cancelRun(providerId);
+    }
+  },
+  getCurrentScope: getCurrentHouseholdMemberScope,
 });
 
 void persistedStateHydrated.then(() => travelSyncCoordinator.resume());
@@ -1351,13 +1372,14 @@ chrome.runtime.onMessage.addListener(
     isProviderLocked: providerIsLocked,
     prepareSyncTarget: async (providerId, expectedScope) =>
       Boolean(await prepareHouseholdSyncTarget(providerId, expectedScope)),
-    confirmHouseholdSync: (correction) => {
-      if (householdConfirmationInFlight) return householdConfirmationInFlight;
-      householdConfirmationInFlight = confirmPendingHouseholdSync(correction)
+    confirmHouseholdSync: (request) => {
+      if (householdConfirmationInFlight) return Promise.resolve({ ok: false, error: "A confirmation is already in progress." });
+      householdConfirmationInFlight = confirmPendingHouseholdSync(request)
         .finally(() => { householdConfirmationInFlight = null; });
       return householdConfirmationInFlight;
     },
-    cancelHouseholdSyncConfirmation: cancelPendingHouseholdSync,
+    cancelHouseholdSyncConfirmation: (operationId) => householdConfirmationInFlight
+      ? Promise.resolve({ ok: false }) : cancelPendingHouseholdSync(undefined, operationId),
     switchHouseholdMember,
     getHouseholdState: getHouseholdPopupState,
     getExtensionProfile: getStoredExtensionProfile,
@@ -1367,6 +1389,20 @@ chrome.runtime.onMessage.addListener(
     offerOperations,
     offerCoordinator,
     retryOfferSaves: retryQueuedOfferSyncs,
+    refreshOfferCache: pullPrimaryOfferUrlCache,
+    getActiveOfferCounts: async (expected, refresh) => {
+      const context = await getStoredHouseholdContext();
+      if (!context) return null;
+      const member = await getSelectedHouseholdMember(context);
+      if (expected) {
+        if (context.accountScopeId !== expected.accountScopeId || context.contextRevision !== expected.contextRevision
+          || !member || member.id !== expected.memberId || member.lifecycleVersion !== expected.memberLifecycleVersion) return null;
+      } else if (context.householdActivated) return null;
+      if (member && !member.isPrimary && !context.capabilities.memberOfferReads) return null;
+      const scope = await getCurrentHouseholdOperationScope();
+      if (scope ? !expected || !householdOperationScopesMatch(expected, scope) : member && !member.isPrimary) return null;
+      return readOfferCounts(scope, refresh);
+    },
     startLegacyOfferOperation: async (issuer) => {
       if (bofaOffers?.isBusy()) return { ok: false, error: "another_offer_run_active" };
       legacyOfferStarting = true;
@@ -1418,7 +1454,9 @@ chrome.runtime.onMessage.addListener(
         issuerCardLastDigits: (message.cardLastDigits as string) ?? null,
         offers: enrolledOffers.map((o) => ({
           ...o,
-          enrolledAt: new Date().toISOString(),
+          // Group confirmed cards by the time the issuer reported completion,
+          // including a partially stopped run and a later save retry.
+          enrolledAt: operation.activationRecordedAt ?? new Date().toISOString(),
         })),
       };
 
@@ -1552,8 +1590,6 @@ async function retryQueuedOfferSyncs(): Promise<OfferSaveRetryResult> {
       saveStatus: "saved",
       saveError: null,
     });
-    await offerOperations.continueAfterEnrollmentCompletion(runId);
-    void offerCoordinator.resume();
   }));
   await Promise.all(result.failedRunIds.map((runId) =>
     offerOperations.resolveQueuedSave(runId, {

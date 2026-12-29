@@ -4,47 +4,53 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Get started with nextcard sync</title>
+    <link rel="preload" href="/fonts/nunito-latin.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="./welcome.css" />
   </head>
   <body>
     <header class="page-width">
-      <a
-        class="brand"
-        href="https://www.nextcard.com/"
-        aria-label="nextcard homepage"
-        ><img src="../icons/icon128.png" alt="" />nextcard sync</a
-      >
-      <p class="installed">Extension installed</p>
+      <a class="brand" href="https://www.nextcard.com/" aria-label="nextcard homepage">
+        <img src="../icons/product-logo-64.png" alt="" width="24" height="24" />
+        <span>nextcard</span>
+      </a>
+      <span class="installed" id="install-label">Extension installed</span>
+      <span class="toolbar-cue" aria-hidden="true">Extensions<img src="./arrow-up-right.svg" alt="" /></span>
     </header>
     <main>
       <nav class="progress" aria-label="Setup progress">
         <ol role="list">
           <li aria-current="step">
-            <span class="step-number">1</span
-            ><span class="step-label">Open</span>
+            <span class="step-number">1</span><span class="step-label">Open</span>
           </li>
           <li>
-            <span class="step-number">2</span
-            ><span class="step-label">Pin</span>
+            <span class="step-number">2</span><span class="step-label">Pin</span>
           </li>
           <li>
-            <span class="step-number">3</span
-            ><span class="step-label">Sign in</span>
+            <span class="step-number">3</span><span class="step-label">Sign in</span>
           </li>
           <li>
-            <span class="step-number">4</span
-            ><span class="step-label">Activate</span>
+            <span class="step-number">4</span><span class="step-label">Activate</span>
           </li>
         </ol>
       </nav>
       <section class="setup" data-step="open" aria-labelledby="step-title">
+        <p id="step-count" class="step-count">Step 1 of 4</p>
+        <h1 id="step-title" tabindex="-1">Open nextcard sync</h1>
+        <p id="step-description" class="description">Use the sidebar to activate offers and sync rewards as you browse.</p>
+        <ol class="pin-directions">
+          <li>Open <strong>Extensions</strong> in your toolbar.</li>
+          <li>Select the pin next to <strong id="pin-instruction-name">nextcard sync</strong>.</li>
+        </ol>
         <div class="illustration" aria-hidden="true">
-          <div class="browser-scene">
-          <div class="browser-preview">
-            <div class="browser-tabs"><span class="browser-tab">nextcard</span><span class="browser-new-tab">+</span></div>
-            <div class="browser-toolbar">
-              <div class="browser-address"><span>nextcard.com</span></div>
-              <svg
+          <div class="browser-tabs">
+            <div class="browser-tab"><img src="../icons/icon16.png" alt="" />nextcard<span>×</span></div>
+            <span>+</span>
+          </div>
+          <div class="browser-toolbar">
+            <span class="toolbar-navigation">‹ &nbsp; › &nbsp; ↻</span>
+            <span class="browser-address">nextcard.com</span>
+            <div class="extensions">
+              <div class="extension-trigger"><svg
                 class="puzzle"
                 viewBox="0 0 24 24"
                 fill="none"
@@ -54,17 +60,14 @@
                 <path
                   d="M9 4H4v5a3 3 0 1 1 0 6v5h5a3 3 0 1 1 6 0h5v-5a3 3 0 1 0 0-6V4h-5a3 3 0 1 0-6 0Z"
                 />
-              </svg>
-              <img class="pinned-icon" src="../icons/icon128.png" alt="" />
-              <div class="browser-avatar"></div>
-            </div>
-            <div class="browser-page"><div class="browser-page-heading"></div><div class="browser-page-line"></div><div class="browser-page-cards"><i></i><i></i><i></i></div></div>
-            <div class="extensions-menu">
-              <p class="menu-heading">Extensions</p>
-              <div class="extension-row">
-                <img src="../icons/icon128.png" alt="" /><span
-                  >nextcard sync</span
-                ><svg
+              </svg></div>
+              <img class="guide-cursor" src="./pointer.svg" alt="" />
+              <div class="extensions-menu">
+                <div class="menu-heading">Extensions<span>×</span></div>
+                <div class="extension-row">
+                  <img src="../icons/icon128.png" alt="" />
+                  <span id="pin-name">nextcard sync</span>
+                  <div class="pin-target"><svg
                   class="pin"
                   viewBox="0 0 24 24"
                   fill="none"
@@ -72,71 +75,24 @@
                   stroke-width="1.8"
                 >
                   <path d="M8 3h8l-1 6 3 3v2H6v-2l3-3-1-6ZM12 14v7" />
-                </svg>
+                </svg></div>
+                  <span class="more">⋮</span>
+                </div>
               </div>
             </div>
-            <div class="panel-preview">
-              <div class="panel-brand">
-                <img src="../icons/icon128.png" alt="" />nextcard sync
-              </div>
-              <div class="panel-sign-in">Sign in to nextcard</div>
-              <div class="panel-offers">
-                <p class="panel-tab">Offers</p>
-                <p>Choose your issuer</p>
-                <div class="preview-action">Check for offers</div>
-              </div>
-            </div>
-            <svg class="tutorial-cursor" viewBox="0 0 24 24" fill="currentColor"><path d="M5 2v17l4-4 3 7 3-1-3-7h6Z" /></svg>
-          </div>
-          </div>
-          <div class="tutorial-captions">
-            <span class="tutorial-caption tutorial-caption--menu">1. Extensions</span>
-            <span class="tutorial-caption tutorial-caption--pin">2. Pin</span>
-            <span class="tutorial-caption tutorial-caption--open">3. Open</span>
+            <span class="browser-avatar"></span>
+            <span class="more">⋮</span>
           </div>
         </div>
-        <p id="step-count" class="step-count">Step 1 of 4</p>
-        <h1 id="step-title" tabindex="-1">Open nextcard sync</h1>
-        <p id="step-description" class="description">
-          Open the extension beside this page to get started.
-        </p>
+        <div class="sidebar-cue" aria-hidden="true"><img src="./arrow-right.svg" alt="" /></div>
         <p id="step-detail" class="detail" hidden></p>
         <div class="setup-actions">
-        <button id="open-extension" type="button" disabled>
-          Open nextcard sync <span aria-hidden="true">→</span>
-        </button>
-        <button id="skip-pin" type="button" hidden>
-          Skip for now
-        </button>
-        <a
-          id="view-offers"
-          class="primary-link"
-          href="https://www.nextcard.com/dashboard/offers"
-          target="_blank"
-          rel="noopener noreferrer"
-          hidden
-          >View my offers <span aria-hidden="true">↗</span></a
-        >
-        <button
-          id="previous-step"
-          class="text-button back-button"
-          type="button"
-          hidden
-        >
-          Back
-        </button>
+          <button id="open-extension" type="button" disabled>Open sidebar</button>
+          <button id="skip-pin" type="button" class="text-button" hidden>Skip for now</button>
+          <a id="view-offers" class="primary-link" href="https://nextcard.com/dashboard/offers" target="_blank" rel="noopener noreferrer" hidden>View offers in nextcard ↗</a>
+          <button id="previous-step" class="text-button back-button" type="button" hidden>Back</button>
         </div>
-        <div class="sidebar-handoff" aria-hidden="true">
-          <svg viewBox="0 0 360 64" fill="none">
-            <path d="M8 32h340M326 10l22 22-22 22" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-        </div>
-        <p
-          id="panel-status"
-          class="status"
-          role="status"
-          aria-live="polite"
-        ></p>
+        <p id="panel-status" class="status" role="status" aria-live="polite"></p>
       </section>
     </main>
     <footer class="page-width">

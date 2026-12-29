@@ -48,6 +48,20 @@ export interface HouseholdSyncTarget {
   operationId: string;
 }
 
+export interface HouseholdConfirmationRequest {
+  operationId: string;
+  correctProfile: boolean;
+  manualConversionRequired: boolean;
+}
+
+// A conversion can require a second prompt for the same operation.
+// A delayed click on the owner check cannot approve a balance conversion.
+export function matchesHouseholdConfirmation(value: unknown, request: HouseholdConfirmationRequest) {
+  return isRecord(value) && isRecord(value.target)
+    && value.target.operationId === request.operationId
+    && (value.manualConversionRequired === true) === request.manualConversionRequired;
+}
+
 export type HouseholdOperationScope = Omit<
   HouseholdSyncTarget,
   "provider" | "operationId"

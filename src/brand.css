@@ -1,0 +1,26 @@
+/* Match apps/web/src/fonts and the dashboard workspace switcher. Keep the
+   wordmark independent of the surrounding page and browser's default font. */
+@font-face {
+  font-family: Nunito;
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/nunito-latin.woff2") format("woff2");
+}
+:root { --nextcard-font: Nunito, ui-sans-serif, system-ui, sans-serif; }
+body, button, input, select, textarea { font-family: var(--nextcard-font); }
+.brand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  height: 28px;
+  color: #f6b156;
+  font: 700 14px/1 var(--nextcard-font);
+  font-synthesis: none;
+  letter-spacing: normal;
+  text-decoration: none;
+}
+.brand img { width: 24px; height: 24px; flex: none; object-fit: contain; }
+.brand span { line-height: 1; }

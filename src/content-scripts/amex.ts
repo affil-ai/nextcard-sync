@@ -16,7 +16,7 @@
 import type { LoginState } from "../lib/types";
 import { extractCardSuffixDigits } from "../lib/card-digits";
 import { createContentScriptRunControl } from "../lib/content-script-run-control";
-import { showOverlay, updateOverlay, updateOverlayProgress, hideOverlay } from "../lib/overlay";
+import { updateOverlayProgress, hideOverlay } from "../lib/overlay";
 import { createLoginStateMonitor } from "../lib/login-state-monitor";
 
 const runControl = createContentScriptRunControl("amex");
@@ -416,7 +416,6 @@ async function runExtraction(attemptId: string, cardIndex?: number) {
   await runControl.sendMessage(attemptId, { type: "LOGIN_STATE", state: loginState });
 
   if (loginState === "logged_out" || loginState === "mfa_challenge") {
-    showOverlay("waiting_for_login", "amex");
     await runControl.sendMessage(attemptId, {
       type: "STATUS_UPDATE",
       status: "waiting_for_login",
@@ -426,7 +425,6 @@ async function runExtraction(attemptId: string, cardIndex?: number) {
     return;
   }
 
-  updateOverlay("extracting", "amex");
   updateOverlayProgress("Finding your Amex cards...");
 
   // Wait for page content — supports both /rewards and /card-benefits/view-all.
@@ -569,30 +567,5 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-let syncActive = false;
-const monitor = createLoginStateMonitor({
-  provider: "amex",
-  detectLoginState,
-  onStateChange(newState) {
-    if (!syncActive) return;
-    if (newState === "logged_in") {
-      updateOverlay("extracting", "amex");
-    } else if (newState === "mfa_challenge") {
-      updateOverlay("mfa_challenge", "amex");
-    } else {
-      updateOverlay("waiting_for_login", "amex");
-    }
-  },
-});
+const monitor = createLoginStateMonitor({ provider: "amex", detectLoginState });
 monitor.start();
-const initialState = monitor.getState();
-chrome.runtime.sendMessage({ type: "GET_PROVIDER_STATUS", provider: "amex" }, (r) => {
-  const s = r?.status;
-  if (s === "extracting" || (s === "detecting_login" && initialState === "logged_in")) {
-    syncActive = true;
-    showOverlay("extracting", "amex");
-  } else if ((s === "waiting_for_login" || s === "detecting_login") && initialState !== "logged_in") {
-    syncActive = true;
-    showOverlay("waiting_for_login", "amex");
-  }
-});

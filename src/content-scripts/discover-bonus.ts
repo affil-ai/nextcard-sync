@@ -1,129 +1,67 @@
-/**
- * Discover 5% Cashback Bonus — auto-activate the quarterly 5% category.
- *
- * Flow: navigate to rewards/5percent page → detect login → show overlay →
- * click "Activate Now" → hide overlay → done.
- */
+import { hideOverlay, showOverlay, updateOverlayProgress } from "../lib/overlay";
 
-import { showOverlay, updateOverlay, updateOverlayProgress, hideOverlay } from "../lib/overlay";
+function readBonusPage() {
+  if (location.origin !== "https://card.discover.com" ||
+      !/^\/web\/rewards\/5percent(?:\/|$)/i.test(location.pathname)) return "unknown";
+  const page = document.querySelector<HTMLElement>("main, [role=main]") ?? document.body;
+  const text = page.innerText ?? page.textContent ?? "";
+  if (/technical difficulties|temporarily unavailable|unable to process|something went wrong/i.test(text)) return "unavailable";
 
-// ── Login detection ────────────────────────────────────────
+  const activate = [...page.querySelectorAll("button, a, [role=button]")].find((el) => {
+    if (!(el instanceof HTMLElement) || el.matches(":disabled, [aria-disabled=true]")
+        || el.closest("[hidden], [aria-hidden=true]") || el.checkVisibility?.() === false) return false;
+    const label = (el.textContent?.trim() || el.getAttribute("aria-label") || "").replace(/\s+/g, " ");
+    return /^activate now$/i.test(label)
+      || (el.matches("button.activate-btn[data-testid='dfs-react-ui__button']") && /^activate\b/i.test(label));
+  });
+  if (activate instanceof HTMLElement) return activate;
 
-function detectLogin(): "logged_in" | "logged_out" | "unknown" {
-  const url = window.location.href.toLowerCase();
-  if (url.includes("/login") || url.includes("/logoff") || url.includes("/logon")) return "logged_out";
-  if (url.includes("card.discover.com")) return "logged_in";
+  // An FAQ like "If you've activated…" and a missing button are not proof.
+  // Require a positive status at the start of a line or sentence.
+  const confirmation = /^(?:you(?:'|’)ve (?:successfully )?activated|you (?:have )?(?:already )?(?:successfully )?activated|you(?:'|’)re (?:now |already )?activated|(?:your )?(?:quarterly )?(?:5% (?:cashback )?)?(?:bonus|category|categories) (?:is |are |has been |have been )?(?:now |already )?activated|activation (?:confirmed|successful|complete))\b/i;
+  if (text.split(/[.!?\n]+/).some((line) => confirmation.test(line.trim().replace(/\s+/g, " ")))) return "active";
   return "unknown";
 }
 
-// ── Find and click the Activate button ─────────────────────
-
-function findActivateButton(): HTMLElement | null {
-  // Primary: look for the specific activate button with data-testid
-  const btn = document.querySelector('button.activate-btn[data-testid="dfs-react-ui__button"]') as HTMLElement | null;
-  if (btn) return btn;
-
-  // Fallback: any button with "Activate Now" text
-  const candidates = document.querySelectorAll("button, a, [role='button']");
-  for (const el of candidates) {
-    const text = el.textContent?.trim().toLowerCase() ?? "";
-    if (text === "activate now") {
-      return el as HTMLElement;
-    }
+async function waitForBonusPage(submitted: boolean) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const result = readBonusPage();
+    if (result === "active" || result === "unavailable" || (!submitted && result instanceof HTMLElement)) return result;
+    await new Promise((resolve) => setTimeout(resolve, 300));
   }
-  return null;
+  return "unknown";
 }
 
-function isAlreadyActivated(): boolean {
-  // Only consider it activated if there's NO activate button on the page
-  return !findActivateButton();
-}
-
-// ── Helpers ────────────────────────────────────────────────
-
-function delay(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-function waitForElement(check: () => HTMLElement | null, maxWaitMs = 15000): Promise<HTMLElement | null> {
-  return new Promise((resolve) => {
-    const existing = check();
-    if (existing) { resolve(existing); return; }
-
-    const timeout = setTimeout(() => { observer.disconnect(); resolve(null); }, maxWaitMs);
-    const observer = new MutationObserver(() => {
-      const el = check();
-      if (el) { observer.disconnect(); clearTimeout(timeout); resolve(el); }
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
-  });
-}
-
-// ── Main flow ──────────────────────────────────────────────
-
-async function activateBonus(): Promise<{ success: boolean; alreadyActive: boolean; error: string | null }> {
-  showOverlay("extracting", "discover");
-  updateOverlayProgress("Looking for 5% bonus activation...");
-
-  await delay(2000);
-
-  // Check if already activated
-  if (isAlreadyActivated()) {
-    updateOverlayProgress("Already activated!");
-    await delay(1000);
+async function activateBonus() {
+  showOverlay("extracting");
+  updateOverlayProgress("Checking your quarterly bonus…");
+  const first = await waitForBonusPage(false);
+  const submitted = first instanceof HTMLElement;
+  if (submitted) {
+    updateOverlayProgress("Waiting for Discover to confirm…");
+    first.click();
+  }
+  const outcome = submitted ? await waitForBonusPage(true) : first;
+  if (outcome === "active") {
     hideOverlay("done");
-    return { success: true, alreadyActive: true, error: null };
+    return { success: true, alreadyActive: !submitted };
   }
-
-  // Find the Activate Now button
-  updateOverlayProgress("Finding Activate button...");
-  const btn = await waitForElement(findActivateButton, 10000);
-
-  if (!btn) {
-    if (isAlreadyActivated()) {
-      updateOverlayProgress("Already activated!");
-      await delay(1000);
-      hideOverlay("done");
-      return { success: true, alreadyActive: true, error: null };
-    }
-    hideOverlay("error");
-    return { success: false, alreadyActive: false, error: "Could not find Activate button" };
-  }
-
-  updateOverlayProgress("Activating 5% bonus...");
-  btn.click();
-
-  await delay(3000);
-
-  if (isAlreadyActivated()) {
-    updateOverlayProgress("Activated!");
-    await delay(1500);
-    hideOverlay("done");
-    return { success: true, alreadyActive: false, error: null };
-  }
-
-  // Try clicking a confirmation button if one appeared
-  const confirmBtn = findActivateButton();
-  if (confirmBtn && confirmBtn !== btn) {
-    confirmBtn.click();
-    await delay(2000);
-  }
-
-  updateOverlayProgress("Done!");
-  await delay(1000);
-  hideOverlay("done");
-  return { success: true, alreadyActive: false, error: null };
+  hideOverlay("error");
+  return {
+    success: false,
+    error: outcome === "unavailable"
+      ? "Discover is having technical difficulties. Check your bonus on Discover before trying again."
+      : "We couldn’t confirm activation. Check the quarterly bonus in your Discover account.",
+  };
 }
 
-// ── Message listener ───────────────────────────────────────
-
+let pending: ReturnType<typeof activateBonus> | undefined;
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message.type === "DISCOVER_BONUS_ACTIVATE") {
-    (async () => {
-      const result = await activateBonus();
-      sendResponse(result);
-    })();
-    return true;
-  }
+  if (message.type !== "DISCOVER_BONUS_ACTIVATE") return;
+  pending ??= activateBonus().catch(() => {
+    hideOverlay("error");
+    return { success: false, error: "Check your bonus on Discover. We couldn’t verify it." };
+  }).finally(() => { pending = undefined; });
+  void pending.then(sendResponse);
+  return true;
 });
-

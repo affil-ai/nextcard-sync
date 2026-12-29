@@ -3,7 +3,6 @@ import type { LoginState, ProviderId } from "./types";
 interface LoginStateMonitorOptions {
   provider: ProviderId;
   detectLoginState: () => LoginState;
-  onStateChange?: (newState: LoginState, oldState: LoginState) => void;
   intervalMs?: number;
 }
 
@@ -57,10 +56,17 @@ function debounce(fn: () => void, ms: number): () => void {
   };
 }
 
+// Only the monitor in this document can tell whether a redirected tab has
+// returned to a login form while the worker is still in the reading phase.
+const activeMonitors = new Map<string, LoginStateMonitor>();
+export function pageLoginState(provider: string) {
+  return activeMonitors.get(provider)?.getState();
+}
+
 export function createLoginStateMonitor(
   options: LoginStateMonitorOptions,
 ): LoginStateMonitor {
-  const { provider, detectLoginState, onStateChange, intervalMs = 3000 } = options;
+  const { provider, detectLoginState, intervalMs = 3000 } = options;
   let lastState: LoginState = "unknown";
   let observer: MutationObserver | null = null;
   let fallbackTimer: ReturnType<typeof setInterval> | null = null;
@@ -76,14 +82,12 @@ export function createLoginStateMonitor(
     }
 
     if (newState !== lastState) {
-      const oldState = lastState;
       lastState = newState;
       chrome.runtime.sendMessage({
         type: "LOGIN_STATE",
         provider,
         state: newState,
       }).catch(() => {});
-      onStateChange?.(newState, oldState);
     }
   }
 
@@ -101,7 +105,7 @@ export function createLoginStateMonitor(
       provider,
       state: lastState,
     }).catch(() => {});
-    onStateChange?.(lastState, "unknown");
+    activeMonitors.set(provider, monitor);
 
     const debouncedCheck = debounce(check, 300);
 
@@ -136,6 +140,7 @@ export function createLoginStateMonitor(
 
   function stop() {
     started = false;
+    if (activeMonitors.get(provider) === monitor) activeMonitors.delete(provider);
     if (observer) {
       observer.disconnect();
       observer = null;
@@ -152,5 +157,6 @@ export function createLoginStateMonitor(
     return lastState;
   }
 
-  return { start, stop, getState, check };
+  const monitor = { start, stop, getState, check };
+  return monitor;
 }

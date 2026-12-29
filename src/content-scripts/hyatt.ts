@@ -9,7 +9,7 @@
 
 import type { HyattLoyaltyData, LoginState } from "../lib/types";
 import { createContentScriptRunControl } from "../lib/content-script-run-control";
-import { showOverlay, updateOverlay, updateOverlayProgress } from "../lib/overlay";
+import { updateOverlayProgress } from "../lib/overlay";
 import { createLoginStateMonitor, isMfaPage } from "../lib/login-state-monitor";
 
 const runControl = createContentScriptRunControl("hyatt");
@@ -250,7 +250,6 @@ async function runExtraction(attemptId: string) {
   await runControl.sendMessage(attemptId, { type: "LOGIN_STATE", state: loginState });
 
   if (loginState !== "logged_in") {
-    showOverlay("waiting_for_login", "hyatt");
     await runControl.sendMessage(attemptId, {
       type: "STATUS_UPDATE",
       status: "waiting_for_login",
@@ -260,14 +259,12 @@ async function runExtraction(attemptId: string) {
     return;
   }
 
-  updateOverlay("extracting", "hyatt");
   updateOverlayProgress("Reading points and tier progress...");
   await waitForSelector('[data-locator="points-balance"], [data-locator="type"]', 20000);
   await runControl.sleep(3000, attemptId);
 
   runControl.throwIfCancelled(attemptId);
   if (detectLoginState() !== "logged_in") {
-    showOverlay("waiting_for_login", "hyatt");
     await runControl.sendMessage(attemptId, { type: "STATUS_UPDATE", status: "waiting_for_login", data: null, error: null });
     return;
   }
@@ -323,31 +320,5 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-let syncActive = false;
-const monitor = createLoginStateMonitor({
-  provider: "hyatt",
-  detectLoginState,
-  onStateChange(newState) {
-    if (!syncActive) return;
-    if (newState === "logged_in") {
-      updateOverlay("extracting", "hyatt");
-    } else if (newState === "mfa_challenge") {
-      updateOverlay("mfa_challenge", "hyatt");
-    } else {
-      updateOverlay("waiting_for_login", "hyatt");
-    }
-  },
-});
+const monitor = createLoginStateMonitor({ provider: "hyatt", detectLoginState });
 monitor.start();
-const initialState = monitor.getState();
-chrome.runtime.sendMessage({ type: "GET_PROVIDER_STATUS", provider: "hyatt" }, (r) => {
-  const s = r?.status;
-  if ((s === "extracting" || s === "detecting_login") && initialState === "logged_in") {
-    syncActive = true;
-    showOverlay("extracting", "hyatt");
-    if (typeof r?.progressMessage === "string") updateOverlayProgress(r.progressMessage);
-  } else if ((s === "extracting" || s === "waiting_for_login" || s === "detecting_login") && initialState !== "logged_in") {
-    syncActive = true;
-    showOverlay("waiting_for_login", "hyatt");
-  }
-});

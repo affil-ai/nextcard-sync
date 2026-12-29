@@ -6,9 +6,7 @@ import {
   canTransitionOfferOperation,
   createOfferOperation,
   getOfferOperationStatusText,
-  getOfferPostEnrollmentNextStep,
   getOfferSaveStatusText,
-  isOfferCompletionContinuing,
   isOfferOperationHistoryFresh,
   isOfferResultFresh,
   normalizeOfferOperationSnapshot,
@@ -152,83 +150,6 @@ describe("offer operation state", () => {
       saveError: "Couldn’t queue the nextcard save for retry.",
     };
     expect(getOfferSaveStatusText(state)).toBe("Couldn’t queue the nextcard save for retry.");
-  });
-
-  it("recognizes the automatic save-and-refresh handoff", () => {
-    const completed = {
-      ...createOfferOperation("chase", "run-continue"),
-      phase: "completed" as const,
-      cards: [{
-        key: "card-0",
-        name: "Sapphire",
-        lastDigits: "1234",
-        availableCount: 10,
-        countStatus: "complete" as const,
-      }],
-      selectedCardKeys: ["card-0"],
-      added: 1,
-    };
-
-    expect(isOfferCompletionContinuing({
-      ...completed,
-      saveStatus: "saving",
-    })).toBe(true);
-    expect(isOfferCompletionContinuing({
-      ...completed,
-      saveStatus: "saved",
-    })).toBe(true);
-    expect(isOfferCompletionContinuing({
-      ...completed,
-      saveStatus: "queued_for_retry",
-    })).toBe(true);
-    expect(isOfferCompletionContinuing({
-      ...completed,
-      saveStatus: "failed",
-    })).toBe(false);
-    expect(isOfferCompletionContinuing({
-      ...completed,
-      selectedCardKeys: [],
-      saveStatus: "saved",
-    })).toBe(false);
-  });
-
-  it("does not claim all offers were added when refreshed counts are unknown", () => {
-    const state = {
-      ...createOfferOperation("chase", "run-unknown"),
-      phase: "ready_to_add" as const,
-      added: 100,
-      total: 100,
-      cards: [{
-        key: "card-0",
-        name: "Sapphire",
-        lastDigits: "1234",
-        availableCount: null,
-        countStatus: "unknown" as const,
-      }],
-    };
-
-    expect(getOfferPostEnrollmentNextStep(state)).toBe(
-      "Refresh the card list to check for any offers still available.",
-    );
-  });
-
-  it("only claims completion from complete zero counts", () => {
-    const state = {
-      ...createOfferOperation("citi", "run-complete"),
-      phase: "ready_to_add" as const,
-      added: 4,
-      cards: [{
-        key: "card-0",
-        name: "Citi card",
-        lastDigits: "5678",
-        availableCount: 0,
-        countStatus: "complete" as const,
-      }],
-    };
-
-    expect(getOfferPostEnrollmentNextStep(state)).toBe(
-      "All currently available offers have been added.",
-    );
   });
 
   it("normalizes corrupt persisted snapshots safely", () => {

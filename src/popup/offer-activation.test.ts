@@ -15,7 +15,7 @@ beforeEach(() => {
 });
 afterEach(() => { removeDocumentListeners(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
-it("keeps card-specific choices through confirmation and releases review with Done", async () => {
+it("keeps card-specific choices through confirmation and releases review with Cancel", async () => {
   vi.useFakeTimers();
   document.documentElement.innerHTML = readFileSync(`${process.cwd()}/src/popup/popup.html`, "utf8");
   const cards: OfferOperationCard[] = ["one", "two"].map((key, index) => ({ key, name: `Card ${index + 1}`, lastDigits: index === 0 ? "1234" : "5678",
@@ -25,32 +25,42 @@ it("keeps card-specific choices through confirmation and releases review with Do
   const ready: OfferOperationState = { ...createOfferOperation("chase", "run"), phase: "ready_to_add",
     checkedAt: new Date().toISOString(), ownedTabId: 42, cards };
   let snapshot: OfferOperationSnapshot = { active: ready, history: { chase: ready } };
+  const listeners: Array<(message: Record<string, unknown>) => void> = [];
   const usage = { accountLevel: "pro", used: 0, remaining: null, limit: null };
   let finishUsage: ((value: typeof usage) => void) | undefined;
   const usageReady = new Promise<typeof usage>((resolve) => { finishUsage = resolve; });
   let profileReady = false;
+  let delayedPoll: Promise<OfferOperationSnapshot> | null = null;
   const sendMessage = vi.fn(async (message: Record<string, unknown>) => {
     switch (message.type) {
       case "GET_AUTH_STATE": return { token: "test-token", email: "test@example.com", signedInAt: "test" };
       case "GET_EXTENSION_PROFILE": return profileReady ? { accountLevel: "pro", offersFirstUiEnabled: true } : null;
       case "GET_OFFER_ACTIVATION_USAGE": return usageReady;
-      case "GET_OFFER_OPERATION_STATUS": return snapshot;
+      case "GET_OFFER_OPERATION_STATUS": return delayedPoll ?? snapshot;
       case "START_OFFER_ENROLLMENT": return { ok: true };
       case "FINISH_OFFER_REVIEW": snapshot = { ...snapshot, active: null }; return { ok: true };
       default: return null;
     }
   });
-  vi.stubGlobal("chrome", { runtime: { sendMessage, onMessage: { addListener: () => {} }, getManifest: () => ({ version: "0.8.5" }), getURL: (path: string) => path },
+  vi.stubGlobal("chrome", { runtime: { sendMessage, onMessage: { addListener: (listener: (typeof listeners)[number]) => listeners.push(listener) }, getManifest: () => ({ version: "0.8.5" }), getURL: (path: string) => path },
     storage: { local: { get: async () => ({ disclosureAccepted: false, consentGiven: true, firstSyncCompleted: true,
       offersIntroVersion: 0, offerConsentVersion: 100 }), set: async () => {}, remove: async () => {} },
       onChanged: { addListener: () => {}, removeListener: () => {} } },
-    tabs: { create: vi.fn() }, windows: { getCurrent: async () => ({ id: 1 }) } });
+    tabs: { create: vi.fn(), query: async () => [] }, windows: { getCurrent: async () => ({ id: 1 }) } });
   await import("./app");
   await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith({ type: "GET_EXTENSION_PROFILE" }));
   expect(document.getElementById("loadingView")?.classList.contains("active")).toBe(true);
   expect(document.getElementById("disclosureView")?.classList.contains("active")).toBe(false);
+  // Advance the popup's 500 ms poll explicitly. Replaying nine snapshots
+  // otherwise spends almost the entire test timeout in real waits.
+  const nextPoll = () => vi.advanceTimersByTimeAsync(500);
   profileReady = true;
-  await vi.waitFor(() => expect(document.querySelectorAll("#chaseOffersReview input")).toHaveLength(1));
+  await nextPoll();
+  expect(document.querySelectorAll("#chaseOfferCardChoices .offer-card-choice")).toHaveLength(2);
+  expect(document.querySelector("#chaseOffersReview input")).toBeNull();
+  expect(document.getElementById("chaseOffersRunBtn")?.hidden).toBe(true);
+  document.querySelector<HTMLButtonElement>("#chaseOfferCardChoices .offer-card-choice")?.click();
+  expect(document.querySelectorAll("#chaseOffersReview input")).toHaveLength(1);
   expect(document.getElementById("homeView")?.classList.contains("active")).toBe(true);
   expect(document.getElementById("disclosureView")?.classList.contains("active")).toBe(false);
   const run = document.getElementById("chaseOffersRunBtn");
@@ -65,28 +75,152 @@ it("keeps card-specific choices through confirmation and releases review with Do
   expect(first.checked).toBe(true);
   first.click();
   expect(run.disabled).toBe(true);
+  const bulk = document.getElementById("chaseOffersRunAllBtn");
+  expect(bulk?.hidden).toBe(true);
   first.click();
+  expect(bulk?.hidden).toBe(true);
   expect(run.textContent).toBe("Activate 1 offer"); expect(run.disabled).toBe(false);
   run.click();
   expect(document.getElementById("offerConfirmBody")?.textContent).toContain("1234");
+  expect(document.getElementById("offerConfirmCards")?.hidden).toBe(true);
   const secondCard = document.querySelectorAll("#chaseOfferCardChoices button")[1];
   if (!(secondCard instanceof HTMLButtonElement)) throw new Error("Missing second card");
   secondCard.click();
   document.getElementById("offerConfirmContinue")?.click();
+  expect(run.disabled).toBe(true);
+  run.click();
+  expect(document.getElementById("offerConfirmModal")?.classList.contains("visible")).toBe(false);
   await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "START_OFFER_ENROLLMENT",
     runId: "run", selectedCardKeys: ["one"], selectedOfferIdsByCard: { one: ["one-offer"] }, total: 1 })));
+  // Simulate a slow ready response arriving after a more recent progress update.
+  let resolvePoll: ((value: OfferOperationSnapshot) => void) | undefined;
+  delayedPoll = new Promise((resolve) => { resolvePoll = resolve; });
+  await vi.advanceTimersByTimeAsync(500);
+  delayedPoll = null;
   const adding: OfferOperationState = { ...ready, phase: "adding", total: 119, processed: 34, added: 0 };
   snapshot = { active: adding, history: { chase: adding } };
-  await vi.waitFor(() => expect(document.getElementById("chaseOffersProgressDetail")?.textContent).toBe("Processing 34 of 119"));
+  await nextPoll();
+  expect(document.getElementById("chaseOffersProgressDetail")?.textContent).toBe("Processing 34 of 119");
+  resolvePoll?.({ active: ready, history: { chase: ready } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(document.getElementById("chaseOffersRunning")?.style.display).not.toBe("none");
   expect(document.getElementById("chaseOffersProgressBar")?.style.width).toBe(`${34 / 119 * 100}%`);
   const verifying: OfferOperationState = { ...adding, processed: 119, verifying: true };
   snapshot = { active: verifying, history: { chase: verifying } };
-  await vi.waitFor(() => expect(document.getElementById("chaseOffersProgressDetail")?.textContent).toBe("Verifying activations…"));
+  await nextPoll();
+  expect(document.getElementById("chaseOffersProgressDetail")?.textContent).toBe("Verifying activations…");
+  for (const listener of listeners) listener({ type: "CHASE_OFFERS_COMPLETE", runId: ready.runId, added: 1 });
+  expect(document.getElementById("chaseOffersDone")?.style.display).toBe("none");
+  const outcome: OfferOperationState = {
+    ...verifying, phase: "completed", verifying: false, added: 1, activatedMerchant: "Coffee & Tea", activationRecordedAt: new Date(1796905800000).toISOString(), saveStatus: "saving", remaining: 0,
+  };
+  snapshot = { active: null, history: { chase: outcome } };
+  await nextPoll();
+  const resultLink = document.querySelector<HTMLButtonElement>("#chaseOffersDone [data-view-offers]");
+  const milestone = document.getElementById("offersSetupMilestone");
+  expect(document.getElementById("chaseOffersSummary")?.textContent).toBe("Saving to nextcard…");
+  expect(resultLink?.hidden).toBe(true);
+  expect(milestone?.hidden).toBe(true);
+  expect(document.getElementById("chaseOffersDone")?.textContent).not.toContain("close its tab");
+  expect(document.querySelector("#chaseOffersDone .is-saving")).not.toBeNull();
+  document.getElementById("rewardsTab")?.click();
+  const offerTab = document.getElementById("offersTab");
+  expect(offerTab?.textContent).toBe("Offers · Saving");
+  outcome.saveStatus = "queued_for_retry";
+  await nextPoll();
+  expect(document.getElementById("chaseOffersRetrySave")).not.toBeNull();
+  expect(milestone?.hidden).toBe(true);
+  expect(resultLink?.hidden).toBe(true);
+  expect(offerTab?.textContent).toBe("Offers · Pending");
+  outcome.saveStatus = "saved";
+  await nextPoll();
+  expect(resultLink?.hidden).toBe(false);
+  expect(offerTab?.textContent).toBe("Offers · Saved");
+  expect(document.querySelector("#chaseOffersDone .is-saving")).toBeNull();
+  offerTab?.click();
+  expect(offerTab?.textContent).toBe("Offers");
+  expect(milestone?.hidden).toBe(false);
+  expect(document.getElementById("chaseOffersCard")?.classList.contains("is-review")).toBe(true);
+  resultLink?.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(chrome.tabs.create).toHaveBeenCalledWith({ active: true, url: expect.stringContaining("q=Coffee+%26+Tea") });
+  expect(chrome.tabs.create).toHaveBeenCalledWith({ active: true, url: expect.stringContaining("activation=chase.1796905800000") });
+  await vi.advanceTimersByTimeAsync(1200);
+  expect(document.getElementById("chaseOffersSummary")?.textContent).toContain("1 offer activated · saved to nextcard");
+  expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "START_OFFER_CHECK" }));
+  document.querySelector<HTMLButtonElement>('[data-finish-offers="chase"]')?.click();
+  expect(document.getElementById("chaseOffersCard")?.classList.contains("is-review")).toBe(false);
   snapshot = { active: ready, history: { chase: ready } };
-  await vi.waitFor(() => expect(document.getElementById("chaseOffersReady")?.style.display).not.toBe("none"));
+  await nextPoll();
+  expect(document.getElementById("chaseOffersReady")?.style.display).not.toBe("none");
+  const view = document.querySelector<HTMLButtonElement>('#chaseOffersReady [data-view-offers]');
+  view?.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(chrome.tabs.create).toHaveBeenLastCalledWith({ active: true, url: expect.stringContaining("recent") });
+  expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({type: "FINISH_OFFER_REVIEW"}));
+  const third = { ...cards[0], key: "three", name: "Card 3", offers: [
+    { id: "chosen", name: "Store", value: null, details: null, terms: null },
+    { id: "skipped", name: "Shop", value: null, details: null, terms: null },
+  ], availableCount: 2 };
+  const incomplete = { ...ready, runId: "partial", cards: [
+    ...cards, { ...third, offers: [] }, { ...third, key: "four", offers: third.offers.slice(0, 1) },
+  ] };
+  snapshot = { active: incomplete, history: { chase: incomplete } };
+  await nextPoll();
+  expect(document.querySelectorAll("#chaseOfferCardChoices .offer-card-choice")).toHaveLength(4);
+  const rows = document.querySelectorAll<HTMLButtonElement>("#chaseOfferCardChoices .offer-card-choice");
+  expect(rows[2]?.textContent).toContain("Unavailable");
+  expect(rows[3]?.textContent).toContain("1 of 2 loaded");
+  expect(bulk?.hidden).toBe(true);
+  rows[2]?.click();
+  expect(document.getElementById("chaseOffersOfferCount")?.textContent).toContain("unavailable");
+  expect(run.hidden).toBe(true);
+  document.querySelector<HTMLButtonElement>("#chaseOfferCardChoices .offer-selected-card button")?.click();
+  rows[3]?.click();
+  expect(document.getElementById("chaseOffersOfferCount")?.textContent).toContain("1 of 2 offers loaded");
+  expect(run.textContent).toBe("Activate 1 offer");
+  const newReady = { ...ready, runId: "fresh", cards: [...cards, third] };
+  snapshot = {active: newReady, history: {chase: newReady}};
+  await nextPoll();
+  expect(document.querySelectorAll("#chaseOfferCardChoices .offer-card-choice")).toHaveLength(3);
+  document.querySelectorAll<HTMLButtonElement>("#chaseOfferCardChoices button")[2]?.click();
+  document.querySelector<HTMLInputElement>('#chaseOffersReview [value="skipped"]')?.click();
+  expect(bulk?.hidden).toBe(true);
+  document.querySelector<HTMLButtonElement>(".offer-selected-card button")?.click();
+  expect(document.getElementById("chaseOffersRunBtn")?.hidden).toBe(true);
+  expect(bulk?.hidden).toBe(false);
+  expect(bulk?.textContent).toContain("3 across 3 cards");
+  expect(document.querySelectorAll("#chaseOfferCardChoices .offer-card-choice strong")[2]?.textContent).toBe("1 of 2 selected");
+  bulk?.click();
+  const list = document.getElementById("offerConfirmCards");
+  expect(list?.hidden).toBe(false);
+  expect(Array.from(document.querySelectorAll("#offerConfirmCards li"), (row) => [
+    row.querySelector("span")?.textContent, row.querySelector("strong")?.textContent,
+  ])).toEqual([
+    ["Card 1 •••• 1234", "1 offer"], ["Card 2 •••• 5678", "1 offer"], ["Card 3 •••• 1234", "1 offer"],
+  ]);
+  expect(document.activeElement).toBe(list);
+  list?.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true }));
+  expect(document.activeElement?.id).toBe("offerConfirmCancel");
+  document.getElementById("offerConfirmCancel")?.click();
+  expect(document.activeElement).toBe(bulk);
+  expect(list?.childElementCount).toBe(0);
+  bulk?.click();
   const done = document.querySelector('[data-finish-offers="chase"]');
-  if (!(done instanceof HTMLButtonElement)) throw new Error("Missing Done button"); done.click();
+  if (!(done instanceof HTMLButtonElement)) throw new Error("Missing exit button");
+  expect(done.textContent).toBe("Cancel");
+  document.getElementById("offerConfirmContinue")?.click();
+  expect(done.disabled).toBe(true);
+  done.click();
+  expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "FINISH_OFFER_REVIEW" }));
+  await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+    type: "START_OFFER_ENROLLMENT", runId: "fresh", total: 3,
+    selectedOfferIdsByCard: { one: ["one-offer"], two: ["two-offer"], three: ["chosen"] },
+  })));
+  await vi.waitFor(() => expect(done.disabled).toBe(false));
+  done.click();
   await vi.waitFor(() => expect(document.getElementById("chaseOffersSummary")?.textContent).toContain("No offers activated"));
+  expect(sendMessage).toHaveBeenCalledWith({ type: "FINISH_OFFER_REVIEW", runId: "fresh" });
   const otherIssuer = document.getElementById("amexOffersDiscoverBtn");
   if (!(otherIssuer instanceof HTMLButtonElement)) throw new Error("Missing issuer button");
   expect(otherIssuer.disabled).toBe(false);
@@ -146,6 +280,16 @@ it("reviews the wrong profile's data removal before confirming a household corre
     switch (message.type) {
       case "GET_AUTH_STATE": return { token: "token", email: "owner@example.com", signedInAt: "test" };
       case "GET_EXTENSION_PROFILE": return { accountLevel: "pro", offersFirstUiEnabled: true };
+      case "GET_ACTIVE_OFFER_COUNTS": return selectedMemberId === "jordan"
+        ? { amex: { offers: 1, cards: null } }
+        : { chase: { offers: 1250, cards: 6 } };
+      case "CHASE_BONUS_ENROLL": return { ok: true, results: [
+        { cardLast4: "4321", outcome: { offersFound: 0, enrollments: [] } },
+      ] };
+      case "GET_ALL_STATUS": return {
+        chase: { status: "done", lastSyncedAt: new Date().toISOString(),
+          data: { cardName: "Synthetic", lastFourDigits: "4321", availablePoints: 100, pendingPoints: null, benefits: [] } }
+      };
       case "GET_HOUSEHOLD_STATE": return {
         context: {
           protocolVersion: 2, accountScopeId: "owner", contextRevision: "revision-1",
@@ -174,7 +318,7 @@ it("reviews the wrong profile's data removal before confirming a household corre
     runtime: { sendMessage, onMessage: { addListener: () => {} }, getManifest: () => ({ version: "0.8.6" }), getURL: (path: string) => path },
     storage: { local: { get: async () => ({ disclosureAccepted: true, consentGiven: true, firstSyncCompleted: true }), set: async () => {}, remove: async () => {} },
       onChanged: { addListener: () => {}, removeListener: () => {} } },
-    tabs: { create: vi.fn() }, windows: { getCurrent: async () => ({ id: 1 }) },
+    tabs: { create: vi.fn(), query: async () => [] }, windows: { getCurrent: async () => ({ id: 1 }) },
   });
   await import("./app");
   const correct = document.getElementById("householdSyncCorrection");
@@ -187,6 +331,21 @@ it("reviews the wrong profile's data removal before confirming a household corre
   document.getElementById("refreshHouseholdProfiles")?.click();
   await vi.waitFor(() => expect(memberSelect.options.length).toBe(3));
   expect(memberSelect.value).toBe("vishal");
+  expect(memberSelect.closest("#profileSettings")).not.toBeNull();
+  expect(document.querySelector("#chaseOffersCard .issuer-count")?.textContent).toBe("1,250 active offers on 6 cards");
+  expect(document.getElementById("chaseBonusCards")?.textContent).toContain("•••• 4321");
+  const name = document.querySelector<HTMLInputElement>("#chaseBonusLastName");
+  const zip = document.querySelector<HTMLInputElement>("#chaseBonusZip");
+  if (!name || !zip) throw new Error("Missing registration fields");
+  name.value = "Example";
+  zip.value = "10001";
+  document.getElementById("chaseBonusRegisterBtn")?.click();
+  await vi.waitFor(() => expect(document.getElementById("chaseBonusResult")?.textContent).toContain("No matching bonuses"));
+  expect(document.getElementById("chaseBonusResult")?.textContent).toContain("Auto Bonus Activation enabled");
+  expect(document.querySelector<HTMLDetailsElement>("#chaseBonusBreakdown")?.open).toBe(false);
+  expect(document.getElementById("chaseBonusRows")?.textContent).toContain("•••• 4321");
+  document.getElementById("manageChaseBonus")?.click();
+  await vi.waitFor(() => expect(chrome.tabs.create).toHaveBeenCalledWith({ active: true, url: expect.stringContaining("/dashboard/auto-bonus-activation") }));
   correct.click();
   await vi.waitFor(() => expect(confirm.textContent).toBe("Clear and sync"));
   expect(document.getElementById("householdSyncConfirmationText")?.textContent).toContain("from Jordan, then sync this login to Vishal");
@@ -224,13 +383,21 @@ it("reviews the wrong profile's data removal before confirming a household corre
   finishSwitch?.({ ok: true });
   await vi.waitFor(() => expect(memberSelect.disabled).toBe(false));
   expect(memberSelect.value).toBe("jordan");
+  expect(memberSelect.closest("#profileNotice")).not.toBeNull();
+  expect(document.querySelector("#chaseOffersCard .issuer-count")).toBeNull();
+  expect(document.querySelector("#amexOffersCard .issuer-count")?.textContent).toBe("1 active offer");
+  expect(document.getElementById("chaseBonusCards")?.textContent).not.toContain("4321");
+  expect(document.getElementById("chaseBonusRows")?.textContent).toBe("");
+  expect(name.value).toBe("");
+  expect(zip.value).toBe("");
+  expect(document.getElementById("chaseBonusInitial")?.style.display).toBe("none");
   expect(document.getElementById("householdProfileRefreshStatus")?.textContent).toContain("Provider sign-ins are unchanged");
   const loginHelp = document.getElementById("householdSyncTargetHelp");
   expect(loginHelp?.textContent).toContain("Changing profiles doesn't switch the account open in your browser.");
   expect(loginHelp?.classList.contains("visually-hidden")).toBe(false);
 });
 
-it.each([true, false])("guides BofA through review and rewards handoff, activate=%s", async (activate) => {
+it.each([true, false])("guides BofA through review and setup completion, activate=%s", async (activate) => {
   vi.resetModules(); vi.useFakeTimers();
   document.documentElement.innerHTML = readFileSync(`${process.cwd()}/src/popup/popup.html`, "utf8");
   type PortalState = import("../providers/bofa-offers").BofaPortalState;
@@ -248,7 +415,7 @@ it.each([true, false])("guides BofA through review and rewards handoff, activate
       case "GET_EXTENSION_PROFILE": return { accountLevel: "pro", offersFirstUiEnabled: true };
       case "RECORD_CONSENT": return { ok: true };
       case "GET_OFFER_OPERATION_STATUS": return { active: null, history: {} };
-      case "GET_OFFER_ACTIVATION_USAGE": return { accountLevel: "pro", used: 0, remaining: null, limit: null };
+      case "GET_OFFER_ACTIVATION_USAGE": return { accountLevel: "pro", used: 489, remaining: null, limit: null };
       case "BOFA_PORTAL_CHECK": state = makeState("checking"); return { ok: true, state };
       case "BOFA_PORTAL_ACTIVATE": state = makeState("activating"); return { ok: true, state };
       case "BOFA_PORTAL_FINISH": state = { ...makeState("ready"), reviewFinished: true }; return { ok: true, state };
@@ -259,7 +426,7 @@ it.each([true, false])("guides BofA through review and rewards handoff, activate
   vi.stubGlobal("chrome", {
     runtime: { sendMessage, onMessage: { addListener() {} }, getManifest: () => ({ version: "0.8.7" }), getURL: (path: string) => path },
     storage: { local: { get: async () => ({ disclosureAccepted: true, consentGiven: true, offerConsentVersion: activate ? 0 : 100 }), set: async () => {}, remove: async () => {} }, onChanged: { addListener() {}, removeListener() {} } },
-    tabs: { create: vi.fn() }, windows: { getCurrent: async () => ({ id: 1 }) },
+    tabs: { create: vi.fn(), query: async () => [] }, windows: { getCurrent: async () => ({ id: 1 }) },
   });
   const app = await import("./app");
   const { mountBofaOffers } = await import("./bofa-offers");
@@ -273,7 +440,7 @@ it.each([true, false])("guides BofA through review and rewards handoff, activate
     document.getElementById("consentCheckbox")?.click();
     document.getElementById("consentContinueBtn")?.click();
   }
-  await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith({ type: "BOFA_PORTAL_CHECK" }));
+  await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith({ type: "BOFA_PORTAL_CHECK", runId: expect.any(String) }));
   expect(document.getElementById("toolsTabPanel")?.dataset.guidedStage).toBe("check_offers");
   expect(document.getElementById("bofaOffersCard")?.classList.contains("guided-active-issuer")).toBe(true);
   expect(document.getElementById("chaseOffersCard")?.classList.contains("guided-active-issuer")).toBe(false);
@@ -293,13 +460,20 @@ it.each([true, false])("guides BofA through review and rewards handoff, activate
     state = { ...makeState("completed"), added: 1 };
     await vi.advanceTimersByTimeAsync(1600);
   } else {
-    buttons().find((button) => button.textContent === "Done")?.click();
+    buttons().find((button) => button.textContent === "Cancel" && !button.hidden)?.click();
     await vi.advanceTimersByTimeAsync(0);
     expect(sendMessage.mock.calls.some(([message]) => message.type === "BOFA_PORTAL_ACTIVATE")).toBe(false);
   }
-  expect(document.getElementById("toolsTabPanel")?.dataset.guidedStage).toBe("sync_rewards");
-  expect(document.getElementById("offersSetupRewardsActions")?.hidden).toBe(false);
+  expect(document.getElementById("toolsTabPanel")?.dataset.guidedStage).toBe(activate ? undefined : "choose_issuer");
+  expect(document.getElementById("offersSetupMilestone")?.hidden).toBe(!activate);
   expect(root?.classList.contains("guided-active-issuer")).toBe(false);
+  if (!activate) {
+    document.getElementById("offersSetupSkip")?.click();
+    expect(document.getElementById("toolsTabPanel")?.dataset.guidedStage).toBeUndefined();
+    expect(document.querySelector<HTMLDetailsElement>("#offersMore")?.open).toBe(false);
+    expect(document.querySelector("#offersMore summary")?.textContent).toContain("Auto bonus activation");
+    expect(document.querySelector(".offer-usage-comparison")?.textContent).toContain("100 max on Free · 389 more activated with Pro");
+  }
   window.dispatchEvent(new Event("pagehide"));
 });
 
@@ -332,9 +506,11 @@ it.each(["ended", "exhausted", "pro-mislabeled"])("handles the %s reservation wi
     runtime: { sendMessage, onMessage: { addListener() {} }, getManifest: () => ({ version: "0.9.1" }), getURL: (path: string) => path },
     storage: { local: { get: async () => ({ disclosureAccepted: true, consentGiven: true, firstSyncCompleted: true, offerConsentVersion: 100 }),
       set: async () => {}, remove: async () => {} }, onChanged: { addListener() {}, removeListener() {} } },
-    tabs: { create: vi.fn() }, windows: { getCurrent: async () => ({ id: 1 }) },
+    tabs: { create: vi.fn(), query: async () => [] }, windows: { getCurrent: async () => ({ id: 1 }) },
   });
   await import("./app");
+  await vi.waitFor(() => expect(document.querySelector("#chaseOfferCardChoices .offer-card-choice")).not.toBeNull());
+  document.querySelector<HTMLButtonElement>("#chaseOfferCardChoices .offer-card-choice")?.click();
   await vi.waitFor(() => expect(document.getElementById("chaseOffersRunBtn")?.textContent).toContain("Activate 1"));
   document.getElementById("chaseOffersRunBtn")?.click();
   await vi.waitFor(() => expect(document.getElementById("offerConfirmModal")?.classList.contains("visible")).toBe(true));
@@ -413,7 +589,7 @@ it("keeps Amex progress truthful when live events and background polling overlap
       },
       onChanged: { addListener: () => {}, removeListener: () => {} },
     },
-    tabs: { create: vi.fn() },
+    tabs: { create: vi.fn(), query: async () => [] },
     windows: { getCurrent: async () => ({ id: 1 }) },
   });
   await import("./app");
@@ -438,4 +614,66 @@ it("keeps Amex progress truthful when live events and background polling overlap
   expect(detail?.textContent).toBe(expected);
   await vi.advanceTimersByTimeAsync(500);
   expect(detail?.textContent).toBe(expected);
+});
+
+it.each(["confirm", "skip"])("routes a travel owner check to the displayed operation on %s", async (action) => {
+  vi.resetModules();
+  vi.useFakeTimers();
+  document.documentElement.innerHTML = readFileSync(process.cwd() + "/src/popup/popup.html", "utf8");
+  let finish!: (result: { ok: boolean }) => void;
+  const request = new Promise(resolve => { finish = resolve; });
+  let pending = true;
+  const sendMessage = vi.fn(async (message: Record<string, unknown>) => {
+    switch (message.type) {
+      case "GET_AUTH_STATE": return { token: "test", signedInAt: "test" };
+      case "GET_EXTENSION_PROFILE": return { accountLevel: "pro", offersFirstUiEnabled: true };
+      case "GET_TRAVEL_SYNC_STATUS": return {
+        status: pending ? "running" : "complete", providerIds: ["marriott"], currentProviderId: pending ? "marriott" : null,
+        startedAt: "2026-09-09T12:00:00.000Z", processedCount: pending ? 0 : 1, failedCount: 0,
+      };
+      case "GET_ALL_STATUS": return { marriott: { status: pending ? "awaiting_confirmation" : "done" } };
+      case "GET_HOUSEHOLD_STATE": return {
+        context: {
+          protocolVersion: 2, accountScopeId: "household", contextRevision: "first",
+          householdActivated: true, capabilities: { householdReads: true, loyaltyWrites: true },
+          members: [
+            { id: "one", displayName: "Alex", isPrimary: true, lifecycleVersion: 1 },
+            { id: "two", displayName: "Jordan", isPrimary: false, lifecycleVersion: 1 },
+          ],
+        },
+        selectedMemberId: "one",
+        pendingConfirmation: pending ? {
+          provider: "marriott", memberDisplayName: "Alex", operationId: "check-A",
+          manualConversionRequired: false, collisionMemberDisplayName: null,
+        } : null,
+      };
+      case "CONFIRM_HOUSEHOLD_SYNC":
+      case "CANCEL_HOUSEHOLD_SYNC_CONFIRMATION":
+        return request;
+      default: return null;
+    }
+  });
+  vi.stubGlobal("chrome", {
+    runtime: { sendMessage, onMessage: { addListener: vi.fn() }, getManifest: () => ({ version: "0.9.11" }), getURL: (path: string) => path },
+    storage: {
+      local: { get: async () => ({ lastHomeDestination: "rewards", firstSyncCompleted: true, consentGiven: true }), set: vi.fn(), remove: vi.fn() },
+      onChanged: { addListener: vi.fn(), removeListener: vi.fn() },
+    },
+    tabs: { create: vi.fn(), query: async () => [] }, windows: { getCurrent: async () => ({ id: 1 }) },
+  });
+  await import("./app");
+  const confirm = document.querySelector<HTMLButtonElement>("#householdSyncConfirmationConfirm");
+  const skip = document.querySelector<HTMLButtonElement>("#householdSyncConfirmationCancel");
+  const exit = document.querySelector<HTMLButtonElement>("#travelExit");
+  if (!confirm || !skip || !exit) throw new Error("Missing travel confirmation");
+  await vi.waitFor(() => expect(skip.closest("#travelCurrent")).not.toBeNull());
+  expect(skip.textContent).toBe("Skip program");
+  const messageType = action === "confirm" ? "CONFIRM_HOUSEHOLD_SYNC" : "CANCEL_HOUSEHOLD_SYNC_CONFIRMATION";
+  (action === "confirm" ? confirm : skip).click();
+  expect(sendMessage).toHaveBeenCalledWith({ type: messageType, operationId: "check-A" });
+  expect(skip.disabled && confirm.disabled && exit.disabled).toBe(true);
+  pending = false;
+  finish({ ok: true });
+  await vi.waitFor(() => expect(document.getElementById("householdSyncConfirmation")?.hidden).toBe(true));
+  expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "CANCEL_TRAVEL_SYNC" }));
 });

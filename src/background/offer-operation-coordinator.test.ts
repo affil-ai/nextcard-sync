@@ -3,6 +3,7 @@ import { createOfferOperationCoordinator } from "./offer-operation-coordinator";
 import { createOfferOperationStore } from "./offer-operation-store";
 
 const storage = new Map<string, unknown>();
+const session = new Map<string, unknown>();
 const getTab = vi.fn();
 const removeTab = vi.fn();
 const sendMessage = vi.fn();
@@ -11,6 +12,7 @@ const updateTab = vi.fn();
 
 beforeEach(() => {
   storage.clear();
+  session.clear();
   getTab.mockReset();
   removeTab.mockReset().mockResolvedValue(undefined);
   sendMessage.mockReset();
@@ -29,6 +31,12 @@ beforeEach(() => {
   vi.stubGlobal("chrome", {
     runtime: { lastError: null },
     storage: {
+      session: {
+        get: async (keys: string[]) => Object.fromEntries(keys.map((key) => [key, session.get(key)])),
+        set: async (values: Record<string, unknown>) => {
+          for (const [key, value] of Object.entries(values)) session.set(key, value);
+        },
+      },
       local: {
         get: vi.fn(async (key: string) => ({ [key]: storage.get(key) })),
         set: vi.fn(async (values: Record<string, unknown>) => {
@@ -461,19 +469,33 @@ it("still interrupts Citi discovery when the owned tab leaves Citi", async () =>
   }
 });
 
-it("reuses the previous Citi check tab on retry instead of accumulating tabs", async () => {
+it.each([
+  { issuer: "citi", url: "https://citi.com/login" },
+  { issuer: "chase", url: "https://secure05a.chase.com/web/auth/dashboard" },
+  { issuer: "amex", url: "https://global.americanexpress.com/offers" },
+  { issuer: "capitalone", url: "https://myaccounts.capitalone.com/accountSummary" },
+] satisfies { issuer: import("../lib/offer-operation").OfferIssuer; url: string }[])("reuses the same $issuer tab after review without navigating it", async ({ issuer, url }) => {
   vi.useFakeTimers();
   try {
-    const tab: chrome.tabs.Tab = { id: 42, url: "https://citi.com/login", status: "complete", index: 0, windowId: 1, active: true, highlighted: true, pinned: false, incognito: false, selected: true, discarded: false, autoDiscardable: true, groupId: -1 };
+    const tab = { id: 42, url, status: "complete" };
     getTab.mockResolvedValue(tab);
     updateTab.mockResolvedValue(tab);
     const store = createOfferOperationStore();
-    const previous = await store.start("citi");
-    await store.patch(previous.state.runId, { phase: "failed", ownedTabId: 42 });
-    const coordinator = createOfferOperationCoordinator(store);
-    expect(await coordinator.startCheck("citi")).toMatchObject({ ok: true, state: { ownedTabId: 42 } });
+    const previous = await store.start(issuer);
+    await store.patch(previous.state.runId, { phase: "checking", ownedTabId: 42 });
+    await store.markReady(previous.state.runId, []);
+    await store.finishReview(previous.state.runId);
+    // Simulate a service worker wake within the same browser session.
+    const coordinator = createOfferOperationCoordinator(createOfferOperationStore());
+    expect(await coordinator.startCheck(issuer)).toMatchObject({ ok: true, state: { ownedTabId: 42 } });
     expect(chrome.tabs.update).toHaveBeenCalledWith(42, { active: true });
     expect(createTab).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(0);
+    if (issuer === "chase") {
+      expect(sendMessage).toHaveBeenCalledWith(42, expect.objectContaining({ type: "CHASE_OFFERS_DISCOVER" }), expect.any(Function));
+    } else {
+      expect(sendMessage).not.toHaveBeenCalled();
+    }
     await coordinator.cancel();
     await vi.advanceTimersByTimeAsync(5_000);
   } finally {
@@ -481,7 +503,7 @@ it("reuses the previous Citi check tab on retry instead of accumulating tabs", a
   }
 });
 
-it.each(["closed", "unrelated", "different-profile"])("opens a fresh Citi tab when the previous tab is %s", async reason => {
+it.each(["closed", "unrelated", "navigating away", "different-profile", "new browser session"])("opens a fresh Citi tab when the previous tab is %s", async reason => {
   vi.useFakeTimers();
   try {
     const store = createOfferOperationStore();
@@ -489,10 +511,11 @@ it.each(["closed", "unrelated", "different-profile"])("opens a fresh Citi tab wh
     const previous = await store.start("citi", reason === "different-profile" ? scope : null);
     await store.patch(previous.state.runId, { phase: "failed", ownedTabId: 42 });
     getTab.mockImplementation(async (id: number) => id === 42
-      ? reason === "closed" ? null : { id: 42, url: reason === "unrelated" ? "https://example.com/" : "https://citi.com/login", status: "complete" }
+      ? reason === "closed" ? null : { id: 42, url: reason === "unrelated" ? "https://example.com/" : "https://citi.com/login", pendingUrl: reason === "navigating away" ? "https://example.com/" : undefined, status: "complete" }
       : { id: 43, url: "https://citi.com/login", status: "complete" });
     createTab.mockResolvedValue({ id: 43 });
-    const coordinator = createOfferOperationCoordinator(store);
+    if (reason === "new browser session") session.clear();
+    const coordinator = createOfferOperationCoordinator(createOfferOperationStore());
     expect(await coordinator.startCheck("citi")).toMatchObject({ ok: true, state: { ownedTabId: 43 } });
     expect(createTab).toHaveBeenCalledOnce();
     expect(chrome.tabs.update).not.toHaveBeenCalled();
@@ -501,6 +524,24 @@ it.each(["closed", "unrelated", "different-profile"])("opens a fresh Citi tab wh
   } finally {
     vi.useRealTimers();
   }
+});
+
+it.each(["cancel", "switch profile"])("does not submit to or close a tab that navigated away before %s", async (action) => {
+  const { store, runId } = await readyChase();
+  getTab.mockResolvedValue({
+    id: 42,
+    url: "https://secure.chase.com/web/auth/dashboard",
+    pendingUrl: "https://example.org/",
+  });
+  const coordinator = createOfferOperationCoordinator(store);
+  expect(await coordinator.startEnrollment(runId, ["card-id-1"], 1))
+    .toMatchObject({ ok: false, error: "issuer_session_unavailable" });
+  expect(await coordinator.refreshCheck(runId)).toMatchObject({ ok: false });
+  if (action === "cancel") await coordinator.cancel(runId);
+  else await coordinator.clearAccountState();
+  expect((await store.getSnapshot()).active).toBeNull();
+  expect(sendMessage).not.toHaveBeenCalled();
+  expect(removeTab).not.toHaveBeenCalled();
 });
 
 it("keeps successful Citi cards reviewable while a failed card has no count or activatable list", async () => {

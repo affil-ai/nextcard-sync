@@ -8,6 +8,7 @@ import {
   retryPendingDetectedOfferSyncs,
   retryPendingOfferSyncs,
   pullOfferUrlCache,
+  readOfferCounts,
   getCachedAmexOfferIds,
   syncDetectedOffersToNextCard,
   syncOffersToNextCard,
@@ -145,6 +146,9 @@ describe("syncOffersToNextCard", () => {
       }),
     );
     const request = fetchMock.mock.calls[0];
+    expect(fetchMock).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      body: expect.stringContaining('"skipOfferMap":true'),
+    }));
     expect(JSON.stringify(request)).toContain("Excludes gift cards.");
     expect(JSON.stringify(request)).toContain("Spend $50 online.");
     expect(storageSet).toHaveBeenCalledWith({
@@ -190,6 +194,7 @@ describe("syncOffersToNextCard", () => {
       memberId: "member-primary",
       contextRevision: "revision-1",
       memberLifecycleVersion: 1,
+      skipOfferMap: true,
     });
     expect(JSON.parse(String(requestBody))).not.toHaveProperty("scope");
     expect(fetchMock).toHaveBeenCalledWith(
@@ -788,13 +793,69 @@ describe("syncDetectedOffersToNextCard", () => {
 });
 
 describe("pullOfferUrlCache", () => {
+  it("counts wallet enrollments before filtering shopping URLs, scoped to the selected member", async () => {
+    const offer = { ...payload.offers[0], issuer: "chase", cardName: "First card", cardLastDigits: "1234",
+      status: "enrolled", merchantUrl: null };
+    const fetchMock = vi.fn(async () => ({ ok: true, json: async () => ({ offers: [
+      offer,
+      { ...offer, merchantName: "Another merchant", merchantUrl: "https://example.com" },
+      { ...offer, cardName: "Second card", cardLastDigits: "5678" },
+      { ...offer, status: "detected" }, { ...offer, expirationDate: "2001-02-03" },
+      { ...offer, issuer: "amex", cardLastDigits: null },
+      { ...offer, issuer: "bankofamerica", portalAction: "ready" },
+      { ...offer, issuer: "bankofamerica", portalAction: "activated", activationExpiresAt: "2001-01-01" },
+      { ...offer, issuer: "bankofamerica", portalAction: "activated", activationExpiresAt: null },
+    ] }) }));
+    vi.stubGlobal("fetch", fetchMock);
+    await pullOfferUrlCache(householdScope);
+    await expect(readOfferCounts(householdScope, false)).resolves.toEqual({
+      chase: { offers: 3, cards: 2 }, amex: { offers: 1, cards: null }, bofa: { offers: 1, cards: null },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    vi.mocked(getCurrentHouseholdOperationScope).mockResolvedValue({ ...householdScope, memberId: "another" });
+    await expect(readOfferCounts(householdScope, false)).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a delayed wallet total after a profile switch", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      vi.mocked(getCurrentHouseholdOperationScope).mockResolvedValue({ ...householdScope, memberLifecycleVersion: 2 });
+      return { ok: true, json: async () => ({ offers: [] }) };
+    }));
+    await expect(readOfferCounts(householdScope, true)).resolves.toBeNull();
+  });
+
+  it("keeps totals when the server renews an unchanged wallet revision and rejects incomplete replies", async () => {
+    const response = { offers: [{ ...payload.offers[0], issuer: "chase", cardName: "Example card",
+      cardLastDigits: "9999", status: "enrolled" }], offerRevision: "rev+1" };
+    const replies = [response, { unchanged: true, offerRevision: "rev+1" },
+      { unchanged: true, offerRevision: "rev+2" }, { offers: [{ issuer: "chase" }] },
+      { unchanged: true, offerRevision: "rev+3" }];
+    const fetchMock = vi.fn(async () => ({ ok: true, json: async () => replies.shift() }));
+    vi.stubGlobal("fetch", fetchMock);
+    const freshScope = { ...householdScope, contextRevision: "new" };
+    vi.mocked(getCurrentHouseholdOperationScope).mockResolvedValue(freshScope);
+    const counts = { chase: { offers: 1, cards: 1 } };
+    await expect(readOfferCounts(freshScope, true)).resolves.toEqual(counts);
+    await expect(readOfferCounts(freshScope, true)).resolves.toEqual(counts);
+    expect(fetchMock).toHaveBeenNthCalledWith(2, expect.stringContaining("offerRevision=rev%2B1"), expect.anything());
+    await expect(readOfferCounts(freshScope, true)).resolves.toEqual(counts);
+    await expect(readOfferCounts(freshScope, true)).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenNthCalledWith(4, expect.stringContaining("offerRevision=rev%2B2"), expect.anything());
+    const nextMember = { ...freshScope, memberId: "another" };
+    vi.mocked(getCurrentHouseholdOperationScope).mockResolvedValue(nextMember);
+    await expect(readOfferCounts(nextMember, true)).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenNthCalledWith(5, expect.stringContaining("offerRevision=initial"), expect.anything());
+  });
+
   it("caches merchant destinations without treating BofA portal URLs as merchants", async () => {
+    const portal = { ...payload.offers[0], issuer: "bankofamerica", cardName: "Portal", cardLastDigits: null };
     vi.stubGlobal("fetch", vi.fn(async () => ({
       ok: true,
       json: async () => ({ offers: [
-        { ...payload.offers[0], merchantUrl: "https://deals.merchant-rewards.com/offers/123", portalAction: "ready" },
-        { ...payload.offers[0], merchantUrl: "https://secure.bankofamerica.com/", portalAction: "ready" },
-        { ...payload.offers[0], merchantUrl: "https://example.com/", portalAction: "ready" },
+        { ...portal, merchantUrl: "https://deals.merchant-rewards.com/offers/123", portalAction: "ready" },
+        { ...portal, merchantUrl: "https://secure.bankofamerica.com/", portalAction: "ready" },
+        { ...portal, merchantUrl: "https://example.com/", portalAction: "ready" },
       ] }),
     })));
     storageSet.mockResolvedValue(undefined);

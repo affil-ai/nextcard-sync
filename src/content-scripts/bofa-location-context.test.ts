@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { runInNewContext } from "node:vm";
 import { captureBofaLocationContext } from "./bofa-location-context";
 
@@ -48,7 +48,7 @@ describe("BofA issuer location context", () => {
     const xhr = new IssuerXHR();
     xhr.open("POST", "/api/offers-search", true);
     xhr.send(body);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await vi.waitFor(() => expect(window.__nextcardBofaLocation).toBeDefined());
     expect(window.__nextcardBofaLocation).toEqual({
       latitude: 37,
       longitude: -122,

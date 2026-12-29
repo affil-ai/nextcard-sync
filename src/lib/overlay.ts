@@ -1,16 +1,6 @@
-/**
- * Shared page overlay for content scripts.
- *
- * Injects a fixed-position status banner into the host page DOM so the user
- * knows nextcard is working and shouldn't navigate away.  Uses Shadow DOM to
- * avoid style collisions with the host page.
- *
- * Usage (from any content script):
- *   import { showOverlay, updateOverlay, hideOverlay } from "../lib/overlay";
- *   showOverlay("waiting_for_login");   // user needs to sign in
- *   updateOverlay("extracting");        // scraping in progress
- *   hideOverlay();                      // done — auto-fades after brief "Done"
- */
+// Renders the fallback in a closed shadow root. Only provider-overlay polls
+// for a tab's operation. Individual scrapers may supply progress text.
+import { loadPageFont } from "./page-font";
 
 export type OverlayStatus = "account_check" | "waiting_for_login" | "mfa_challenge" | "extracting" | "done" | "cancelled" | "error";
 
@@ -29,15 +19,9 @@ const ICON_URL = chrome.runtime.getURL("src/icons/icon128.png");
 // Keep a reference so we can update / remove later
 let hostEl: HTMLElement | null = null;
 let shadowRoot: ShadowRoot | null = null;
-let pollInterval: ReturnType<typeof setInterval> | null = null;
 let currentStatus: OverlayStatus | null = null;
-let knownProvider: string | null = null;
-// Offer checks have their own lifecycle and cancellation, separate from rewards sync.
-interface OverlayOperationControls {
-  statusMessage: Record<string, unknown>;
-  cancelMessage: Record<string, unknown>;
-}
-let operationControls: OverlayOperationControls | null = null;
+type PageOperation = Pick<PageOverlayOperation, "kind" | "provider" | "operationId">;
+let operation: PageOperation | undefined;
 let lastProgressMessage: string | null = null;
 let isMinimized = false;
 
@@ -50,7 +34,7 @@ function getStatusConfig(status: OverlayStatus) {
     case "account_check":
       return {
         heading: "Check the signed-in account",
-        steps: ["Switch accounts if needed, then select Continue sync in the sidebar."],
+        steps: ["Sign in or switch accounts here, then select Continue sync in the sidebar."],
         dotClass: "dot-waiting",
         showShield: false,
         showProgressMessage: false,
@@ -117,7 +101,7 @@ const OVERLAY_STYLES = /* css */ `
     position: fixed;
     inset: 0;
     z-index: 2147483647;
-    font-family: "Nunito", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    font-family: "nextcard Nunito", system-ui, sans-serif;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -137,9 +121,13 @@ const OVERLAY_STYLES = /* css */ `
   .nc-backdrop {
     position: absolute;
     inset: 0;
-    background: rgba(0, 0, 0, 0.56);
+    background: rgba(25, 19, 17, 0.60);
     pointer-events: none;
     animation: nc-backdrop-in 0.3s ease-out;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :host * { animation: none !important; transition: none !important; }
   }
 
   :host(.nc-login) {
@@ -166,10 +154,11 @@ const OVERLAY_STYLES = /* css */ `
     height: 36px;
   }
 
-  :host(.nc-login) .nc-body {
-    gap: 7px;
-    padding-right: 64px;
-  }
+  :host(.nc-login) .nc-body { gap: 7px; }
+  :host(.nc-login) .nc-minimize-button ~ .nc-body { padding-right: 64px; }
+  :host(.nc-login) .nc-banner { animation: none; }
+  :host(.nc-login) .nc-static-warning { font-size: 12px; }
+
 
   :host(.nc-login) .nc-heading {
     font-size: 15px;
@@ -453,7 +442,7 @@ const OVERLAY_STYLES = /* css */ `
     background: transparent;
     color: #725f54;
     padding: 4px;
-    font: 700 11px/1.2 "Nunito", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    font: 700 11px/1.2 "nextcard Nunito", system-ui, sans-serif;
     cursor: pointer;
   }
 
@@ -508,14 +497,14 @@ function buildBanner(status: OverlayStatus): string {
   if (cfg.showProgressMessage) {
     extractingHtml = `
       <div class="nc-progress-message"></div>
-      <div class="nc-static-warning">${INFO_SVG}<span>Don't click anything, close, or leave this page</span></div>
+      <div class="nc-static-warning">${INFO_SVG}<span>Keep this tab open and leave the page as it is.</span></div>
       <div class="nc-progress"><div class="nc-progress-bar"></div></div>
     `;
   } else if (status === "extracting") {
     extractingHtml = `<div class="nc-progress"><div class="nc-progress-bar"></div></div>`;
   }
 
-  const cancelHtml = knownProvider && (status === "extracting" || isLoginStatus(status))
+  const cancelHtml = operation && (status === "extracting" || isLoginStatus(status))
     ? `<div class="nc-actions"><button class="nc-cancel-button" type="button">Cancel sync</button><span class="nc-cancel-error" role="alert" hidden></span></div>`
     : "";
   const logoHtml = `<img class="nc-logo" src="${ICON_URL}" alt="nextcard" />`;
@@ -530,7 +519,6 @@ function buildBanner(status: OverlayStatus): string {
     : "";
 
   return `
-    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;800&display=swap" rel="stylesheet"/>
     <style>${OVERLAY_STYLES}</style>
     <div class="nc-backdrop"></div>
     <div class="nc-banner">
@@ -572,13 +560,15 @@ function wireOverlayControls(): void {
   }
   const cancelButton = shadowRoot.querySelector(".nc-cancel-button");
   const cancelError = shadowRoot.querySelector(".nc-cancel-error");
-  if (cancelButton instanceof HTMLButtonElement) {
+  const target = operation;
+  if (cancelButton instanceof HTMLButtonElement && target) {
     cancelButton.addEventListener("click", async () => {
-      if (!knownProvider) return;
+      if (target !== operation || !cancelButton.isConnected) return;
       cancelButton.disabled = true;
       try {
-        const result = await chrome.runtime.sendMessage(operationControls?.cancelMessage ?? { type: "CANCEL_SYNC", provider: knownProvider });
-        if (result?.ok === false) throw new Error("Could not cancel. Try the Cancel button in the sidebar.");
+        const result = await chrome.runtime.sendMessage({ type: "CANCEL_PAGE_OVERLAY_OPERATION", ...target });
+        if (operation !== target) return;
+        if (result?.ok !== true) throw new Error("Could not cancel. Try the Cancel button in the sidebar.");
         hideOverlay("cancelled");
       } catch {
         cancelButton.disabled = false;
@@ -599,7 +589,8 @@ function renderBanner(status: OverlayStatus): void {
 
 function updateHostClasses(status: OverlayStatus): void {
   if (!hostEl) return;
-  if (isLoginStatus(status)) {
+  if (isLoginStatus(status) || (operation && status === "extracting")) {
+    if (!isLoginStatus(status)) isMinimized = false;
     hostEl.classList.add("nc-login");
     hostEl.classList.toggle("nc-minimized", isMinimized);
   } else {
@@ -608,71 +599,36 @@ function updateHostClasses(status: OverlayStatus): void {
   }
 }
 
-/**
- * Show the overlay banner on the page. If it already exists, updates it.
- * Automatically polls the service worker and dismisses when sync completes.
- */
 function injectWhenReady(el: HTMLElement): void {
   if (document.body) {
     // Defer to next frame so the page's own rendering can start first
-    requestAnimationFrame(() => document.body.appendChild(el));
+    requestAnimationFrame(() => { if (hostEl === el && !el.isConnected) document.body?.appendChild(el); });
   } else {
     // Body doesn't exist yet — wait for it
     const observer = new MutationObserver(() => {
       if (document.body) {
         observer.disconnect();
-        requestAnimationFrame(() => document.body.appendChild(el));
+        requestAnimationFrame(() => { if (hostEl === el && !el.isConnected) document.body?.appendChild(el); });
       }
     });
     observer.observe(document.documentElement, { childList: true });
   }
 }
 
-function startPollIfNeeded() {
-  const p = knownProvider;
-  if (!p || pollInterval) return;
-  pollInterval = setInterval(() => {
-    chrome.runtime.sendMessage(operationControls?.statusMessage ?? { type: "GET_PROVIDER_STATUS", provider: p }, (r) => {
-      if (chrome.runtime.lastError) return;
-      const s = r?.status;
-      if (operationControls && s === "idle") {
-        removeOverlay();
-        return;
-      }
-      // Keep long-running multi-page flows visually in sync as the worker advances.
-      if (r?.accountPreparation) {
-        updateOverlay("account_check");
-      } else if (s === "extracting" && currentStatus !== "extracting") {
-        updateOverlay("extracting");
-      } else if (s === "mfa_challenge" && currentStatus !== "mfa_challenge") {
-        updateOverlay("mfa_challenge");
-      } else if (s === "waiting_for_login" && currentStatus !== "waiting_for_login" && currentStatus !== "mfa_challenge") {
-        updateOverlay("waiting_for_login");
-      } else if (s === "awaiting_confirmation") {
-        // Reading is complete. The sidebar owns profile confirmation.
-        removeOverlay();
-      } else if (s === "done") {
-        hideOverlay("done");
-      } else if (s === "error" || s === "cancelled") {
-        hideOverlay(s === "error" ? "error" : "cancelled");
-      }
-      // Update progress message from service worker (for multi-phase/multi-card flows)
-      if (s === "extracting" && r?.progressMessage) {
-        updateOverlayProgress(r.progressMessage);
-      }
-    });
-  }, 2000);
-}
-
-export function showOverlay(status: OverlayStatus, provider?: string, controls?: OverlayOperationControls): void {
-  if (provider) knownProvider = provider;
-  operationControls = controls ?? null;
-
+export function showOverlay(status: OverlayStatus, target?: PageOperation): void {
+  if (hostEl && (operation?.operationId !== target?.operationId ||
+      operation?.kind !== target?.kind || operation?.provider !== target?.provider)) {
+    removeOverlay();
+  }
   if (hostEl) {
-    updateOverlay(status, provider);
+    hostEl.classList.remove("nc-fade-out");
+    if (!hostEl.isConnected && document.body) document.body.appendChild(hostEl);
+    updateOverlay(status);
     return;
   }
 
+  operation = target;
+  loadPageFont();
   hostEl = document.createElement("div");
   hostEl.id = HOST_ID;
   updateHostClasses(status);
@@ -680,56 +636,14 @@ export function showOverlay(status: OverlayStatus, provider?: string, controls?:
   currentStatus = status;
   renderBanner(status);
   injectWhenReady(hostEl);
-
-  startPollIfNeeded();
 }
 
-/**
- * Update the overlay status without recreating it.
- */
-export function updateOverlay(status: OverlayStatus, provider?: string): void {
-  if (provider) knownProvider = provider;
-
-  if (!shadowRoot || !hostEl) {
-    showOverlay(status, provider);
-    return;
-  }
-  if (status === currentStatus) {
-    startPollIfNeeded();
-    return;
-  }
-
-  // Crossfade the banner content when switching states (e.g. waiting_for_login → extracting)
-  const banner = shadowRoot.querySelector(".nc-banner") as HTMLElement | null;
-  if (banner) {
-    banner.style.transition = "opacity 0.25s ease";
-    banner.style.opacity = "0";
-    setTimeout(() => {
-      updateHostClasses(status);
-      currentStatus = status;
-      renderBanner(status);
-      const newBanner = shadowRoot?.querySelector(".nc-banner");
-      if (newBanner instanceof HTMLElement) {
-        newBanner.style.opacity = "0";
-        newBanner.style.transition = "opacity 0.3s ease";
-        requestAnimationFrame(() => { newBanner.style.opacity = "1"; });
-      }
-    }, 250);
-  } else {
-    updateHostClasses(status);
-    currentStatus = status;
-    renderBanner(status);
-  }
-
-  startPollIfNeeded();
-}
-
-/**
- * Stop the overlay's automatic status polling. Use when the content script
- * manages the overlay lifecycle directly (e.g. Southwest in-place login).
- */
-export function stopOverlayPoll(): void {
-  if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
+function updateOverlay(status: OverlayStatus): void {
+  if (status === currentStatus) return;
+  lastProgressMessage = null;
+  currentStatus = status;
+  updateHostClasses(status);
+  renderBanner(status);
 }
 
 /**
@@ -741,25 +655,28 @@ export function updateOverlayProgress(message: string): void {
   if (message === lastProgressMessage) return;
   lastProgressMessage = message;
 
-  const el = shadowRoot.querySelector(".nc-progress-message") as HTMLElement | null;
+  const el = shadowRoot.querySelector<HTMLElement>(".nc-progress-message");
   if (!el) return;
 
-  // Crossfade: fade out → swap text → fade in
-  el.style.opacity = "0";
-  setTimeout(() => {
+  if (!el.textContent) {
     el.textContent = message;
     el.style.opacity = "1";
-  }, 200);
+    return;
+  }
+  el.style.opacity = "0";
+  setTimeout(() => {
+    if (lastProgressMessage !== message) return;
+    el.textContent = message;
+    el.style.opacity = "1";
+  }, 150);
 }
 
 export function removeOverlay(): void {
-  stopOverlayPoll();
   hostEl?.remove();
   hostEl = null;
   shadowRoot = null;
   currentStatus = null;
-  knownProvider = null;
-  operationControls = null;
+  operation = undefined;
   lastProgressMessage = null;
   isMinimized = false;
 }
@@ -769,17 +686,16 @@ export function removeOverlay(): void {
  * Pass `"error"` to show the error state instead.
  */
 export function hideOverlay(finalStatus: "done" | "error" | "cancelled" = "done"): void {
-  if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
   if (!shadowRoot || !hostEl) return;
 
   updateOverlay(finalStatus);
 
+  const finishing = hostEl;
   setTimeout(() => {
-    if (hostEl) {
-      hostEl.classList.add("nc-fade-out");
-      setTimeout(() => {
-        removeOverlay();
-      }, 350);
-    }
+    if (hostEl !== finishing || currentStatus !== finalStatus) return;
+    finishing.classList.add("nc-fade-out");
+    setTimeout(() => {
+      if (hostEl === finishing && currentStatus === finalStatus) removeOverlay();
+    }, 350);
   }, finalStatus === "done" ? 1500 : 800);
 }

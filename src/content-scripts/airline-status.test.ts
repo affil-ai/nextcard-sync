@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 vi.mock("../lib/overlay", () => ({
-  showOverlay: vi.fn(), updateOverlay: vi.fn(), updateOverlayProgress: vi.fn(),
+  hideOverlay: vi.fn(), showOverlay: vi.fn(), updateOverlay: vi.fn(), updateOverlayProgress: vi.fn(),
 }));
 vi.mock("../lib/login-state-monitor", () => ({
   createLoginStateMonitor: () => ({ start() {}, getState: () => "logged_in" }),
@@ -18,6 +18,7 @@ beforeEach(() => {
 afterEach(() => {
   document.body.innerHTML = "";
   Reflect.deleteProperty(document.body, "innerText");
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -54,4 +55,66 @@ it.each([
   const { scrapeAccountPage } = await import("./frontier");
   document.body.innerHTML = markup;
   expect(scrapeAccountPage().eliteStatus).toBe(expected);
+});
+
+async function startFrontier() {
+  vi.useFakeTimers();
+  vi.resetModules();
+  document.body.innerHTML = '<div class="user-logged-in"><div class="user-name">Hi, Test | 123 mi.</div></div>';
+  const sent = vi.fn(async (_message: Record<string, unknown>) => {});
+  type Listener = (message: Record<string, unknown>, sender: object, respond: () => void) => void;
+  let receive: Listener = () => { throw new Error("Frontier listener missing"); };
+  vi.stubGlobal("chrome", { runtime: {
+    sendMessage: sent,
+    onMessage: { addListener(listener: Listener) { receive = listener; } },
+  } });
+  await import("./frontier");
+  const dispatch = (type: string) =>
+    receive({ type, provider: "frontier", attemptId: "active" }, {}, () => {});
+  dispatch("START_EXTRACTION");
+  await vi.advanceTimersByTimeAsync(0);
+  return { dispatch, sent };
+}
+
+it("reports a blank signed-in Frontier profile without saving the greeting balance or asking for another login", async () => {
+  const { sent } = await startFrontier();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(sent).toHaveBeenCalledWith(expect.objectContaining({
+    type: "STATUS_UPDATE", status: "error", data: null, error: expect.stringContaining("miles didn’t load"),
+    provider: "frontier", attemptId: "active",
+  }));
+  expect(sent).not.toHaveBeenCalledWith(expect.objectContaining({ status: "waiting_for_login" }));
+  expect(sent).not.toHaveBeenCalledWith(expect.objectContaining({ type: "EXTRACTION_DONE" }));
+});
+
+it("waits through placeholder tiles for the actual Frontier profile", async () => {
+  const { sent } = await startFrontier();
+  document.body.insertAdjacentHTML("beforeend", '<div class="loyalty-tile">Loading</div>');
+  await vi.advanceTimersByTimeAsync(8200);
+  expect(sent).not.toHaveBeenCalledWith(expect.objectContaining({ type: "STATUS_UPDATE" }));
+  document.body.insertAdjacentHTML("beforeend", '<div class="loyalty-tile">TRAVEL MILES: <b class="tile-hero">4,321</b></div>');
+  await vi.advanceTimersByTimeAsync(500);
+  expect(sent).toHaveBeenCalledWith(expect.objectContaining({
+    type: "EXTRACTION_DONE", data: expect.objectContaining({ milesBalance: 4321, memberName: "Test" }),
+  }));
+});
+
+it("gives a visible login prompt precedence over old Frontier profile data", async () => {
+  const { sent } = await startFrontier();
+  document.body.insertAdjacentHTML("beforeend", '<div class="loyalty-tile">TRAVEL MILES: <b class="tile-hero">4,321</b></div>');
+  const password = document.createElement("input");
+  password.type = "password";
+  Object.defineProperty(password, "offsetParent", { value: document.body });
+  document.body.append(password);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(sent).toHaveBeenCalledWith(expect.objectContaining({ type: "STATUS_UPDATE", status: "waiting_for_login" }));
+  expect(sent).not.toHaveBeenCalledWith(expect.objectContaining({ type: "EXTRACTION_DONE" }));
+});
+
+it("stops watching Frontier after the member skips it", async () => {
+  const { sent, dispatch } = await startFrontier();
+  dispatch("ABORT_SYNC_RUN");
+  sent.mockClear();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(sent).not.toHaveBeenCalled();
 });

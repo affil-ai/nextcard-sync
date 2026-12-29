@@ -5,7 +5,7 @@
 
 import type { IHGLoyaltyData, LoginState } from "../lib/types";
 import { createContentScriptRunControl } from "../lib/content-script-run-control";
-import { showOverlay, updateOverlay, updateOverlayProgress } from "../lib/overlay";
+import { updateOverlayProgress } from "../lib/overlay";
 import { createLoginStateMonitor } from "../lib/login-state-monitor";
 
 const runControl = createContentScriptRunControl("ihg");
@@ -168,7 +168,6 @@ async function runExtraction(attemptId: string) {
   await runControl.sendMessage(attemptId, { type: "LOGIN_STATE", state: loginState });
 
   if (loginState === "logged_out" || loginState === "mfa_challenge") {
-    showOverlay("waiting_for_login", "ihg");
     await runControl.sendMessage(attemptId, {
       type: "STATUS_UPDATE",
       status: "waiting_for_login",
@@ -178,7 +177,6 @@ async function runExtraction(attemptId: string) {
     return;
   }
 
-  updateOverlay("extracting", "ihg");
   updateOverlayProgress("Reading points and nights progress...");
   const hasContent = await waitForAccountContent(attemptId);
   if (!hasContent) {
@@ -202,7 +200,6 @@ async function runExtraction(attemptId: string) {
       data: null,
       error: null,
     });
-    showOverlay("waiting_for_login", "ihg");
     return;
   }
 
@@ -233,30 +230,5 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-let syncActive = false;
-const monitor = createLoginStateMonitor({
-  provider: "ihg",
-  detectLoginState,
-  onStateChange(newState) {
-    if (!syncActive) return;
-    if (newState === "logged_in") {
-      updateOverlay("extracting", "ihg");
-    } else if (newState === "mfa_challenge") {
-      updateOverlay("mfa_challenge", "ihg");
-    } else {
-      updateOverlay("waiting_for_login", "ihg");
-    }
-  },
-});
+const monitor = createLoginStateMonitor({ provider: "ihg", detectLoginState });
 monitor.start();
-const initialState = monitor.getState();
-chrome.runtime.sendMessage({ type: "GET_PROVIDER_STATUS", provider: "ihg" }, (response) => {
-  const status = response?.status;
-  if (status === "extracting" || (status === "detecting_login" && initialState === "logged_in")) {
-    syncActive = true;
-    showOverlay("extracting", "ihg");
-  } else if ((status === "waiting_for_login" || status === "detecting_login") && initialState !== "logged_in") {
-    syncActive = true;
-    showOverlay("waiting_for_login", "ihg");
-  }
-});

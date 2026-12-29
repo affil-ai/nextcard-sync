@@ -5,7 +5,7 @@
 
 import type { DiscoverLoyaltyData, LoginState } from "../lib/types";
 import { createContentScriptRunControl } from "../lib/content-script-run-control";
-import { showOverlay, updateOverlay, updateOverlayProgress } from "../lib/overlay";
+import { updateOverlayProgress } from "../lib/overlay";
 import { createLoginStateMonitor } from "../lib/login-state-monitor";
 
 const runControl = createContentScriptRunControl("discover");
@@ -108,7 +108,6 @@ async function runExtraction(attemptId: string) {
   await runControl.sendMessage(attemptId, { type: "LOGIN_STATE", state: loginState });
 
   if (loginState === "logged_out" || loginState === "mfa_challenge") {
-    showOverlay("waiting_for_login", "discover");
     await runControl.sendMessage(attemptId, {
       type: "STATUS_UPDATE",
       status: "waiting_for_login",
@@ -118,7 +117,6 @@ async function runExtraction(attemptId: string) {
     return;
   }
 
-  updateOverlay("extracting", "discover");
   updateOverlayProgress("Reading cashback balance...");
   await waitForSelector('[data-testid="rewardsBalance"], [data-testid="headerCardDetails"]', 20000);
   await runControl.sleep(2000, attemptId);
@@ -152,30 +150,5 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-let syncActive = false;
-const monitor = createLoginStateMonitor({
-  provider: "discover",
-  detectLoginState,
-  onStateChange(newState) {
-    if (!syncActive) return;
-    if (newState === "logged_in") {
-      updateOverlay("extracting", "discover");
-    } else if (newState === "mfa_challenge") {
-      updateOverlay("mfa_challenge", "discover");
-    } else {
-      updateOverlay("waiting_for_login", "discover");
-    }
-  },
-});
+const monitor = createLoginStateMonitor({ provider: "discover", detectLoginState });
 monitor.start();
-const initialState = monitor.getState();
-chrome.runtime.sendMessage({ type: "GET_PROVIDER_STATUS", provider: "discover" }, (r) => {
-  const s = r?.status;
-  if (s === "extracting" || (s === "detecting_login" && initialState === "logged_in")) {
-    syncActive = true;
-    showOverlay("extracting", "discover");
-  } else if ((s === "waiting_for_login" || s === "detecting_login") && initialState !== "logged_in") {
-    syncActive = true;
-    showOverlay("waiting_for_login", "discover");
-  }
-});

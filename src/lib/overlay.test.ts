@@ -1,101 +1,82 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
 
-afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => {
+  window.dispatchEvent(new Event("pagehide"));
+  vi.clearAllTimers();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.resetModules();
+});
 
-it("keeps sign-in nonblocking and offers cancellation during login and reading", async () => {
+async function setup() {
   vi.useFakeTimers();
-  let root: ShadowRoot | null = null;
   const attach = Element.prototype.attachShadow;
+  const roots: ShadowRoot[] = [];
   vi.spyOn(Element.prototype, "attachShadow").mockImplementation(function (this: Element, options) {
-    root = attach.call(this, options);
+    const root = attach.call(this, options);
+    roots.push(root);
     return root;
   });
-  let polledStatus = "extracting";
-  let accountPreparation = false;
-  const sendMessage = vi.fn((_message: unknown, reply?: (response: { status: string; accountPreparation: { attemptId: string; memberDisplayName: string } | null }) => void) => {
-    reply?.({ status: polledStatus, accountPreparation: accountPreparation ? { attemptId: "run-1", memberDisplayName: "Mom" } : null });
-    return Promise.resolve({ ok: true });
-  });
+  let response: unknown = { status: "idle" };
+  const sendMessage = vi.fn(async (message: Record<string, unknown>) =>
+    message.type === "GET_PAGE_OVERLAY_STATUS" ? response : { ok: true });
   vi.stubGlobal("chrome", { runtime: { getURL: (path: string) => path, sendMessage } });
-  const overlay = await import("./overlay");
-  overlay.showOverlay("mfa_challenge", "capitalone");
+  await import("../content-scripts/provider-overlay");
   await vi.advanceTimersByTimeAsync(20);
-  expect(document.getElementById("nextcard-sync-overlay")?.classList.contains("nc-login")).toBe(true);
-  function currentRoot() { if (!root) throw new Error("Missing overlay"); return root; }
-  expect(currentRoot().textContent).toContain("Complete the security verification");
-  expect(currentRoot().querySelector(".nc-cancel-button")?.textContent).toBe("Cancel sync");
-  overlay.updateOverlay("extracting", "capitalone");
-  await vi.advanceTimersByTimeAsync(300);
-  polledStatus = "waiting_for_login";
-  accountPreparation = true;
-  await vi.advanceTimersByTimeAsync(2300);
-  expect(currentRoot().textContent).toContain("Check the signed-in account");
-  expect(currentRoot().textContent).toContain("Continue sync in the sidebar");
-  expect(currentRoot().textContent).not.toContain("read your data automatically");
-  expect(currentRoot().textContent).not.toContain("Don't click anything");
-  accountPreparation = false;
-  polledStatus = "extracting";
-  await vi.advanceTimersByTimeAsync(2300);
-  expect(currentRoot().textContent).toContain("nextcard is reading your account");
-  polledStatus = "awaiting_confirmation";
-  await vi.advanceTimersByTimeAsync(2000);
-  expect(document.getElementById("nextcard-sync-overlay")).toBeNull();
-  expect(sendMessage).not.toHaveBeenCalledWith({ type: "CANCEL_SYNC", provider: "capitalone" });
-  const pollCount = sendMessage.mock.calls.length;
-  await vi.advanceTimersByTimeAsync(4000);
-  expect(sendMessage).toHaveBeenCalledTimes(pollCount);
-  overlay.showOverlay("extracting", "capitalone");
-  await vi.advanceTimersByTimeAsync(20);
-  const cancel = currentRoot().querySelector(".nc-cancel-button");
-  if (!(cancel instanceof HTMLButtonElement)) throw new Error("Missing cancel button");
-  cancel.click();
-  await vi.advanceTimersByTimeAsync(300);
-  expect(sendMessage).toHaveBeenCalledWith({ type: "CANCEL_SYNC", provider: "capitalone" });
-  expect(currentRoot().textContent).toContain("Sync cancelled");
-  await vi.advanceTimersByTimeAsync(1500);
+  return {
+    roots, sendMessage,
+    async poll(next: unknown) {
+      response = next;
+      await vi.advanceTimersByTimeAsync(1000);
+    },
+  };
+}
+
+it("shows no page UI while the sidebar guides the user, restores a stable fallback and releases it", async () => {
+  const { roots, poll, sendMessage } = await setup();
+  const run = { provider: "chase", kind: "offers", operationId: "offer-run" };
+  expect(roots).toHaveLength(0);
+  await poll({ ...run, status: "waiting_for_login" });
+  const root = roots[0];
+  expect(root.textContent).toContain("waiting for you to sign in");
+  root.querySelector<HTMLButtonElement>(".nc-minimize-button")?.click();
+  await poll({ ...run, status: "waiting_for_login" });
+  expect(root.host.classList.contains("nc-minimized")).toBe(true);
+  await poll({ ...run, status: "extracting", progressMessage: "Reading cards" });
+  expect(root.host.classList.contains("nc-minimized")).toBe(false);
+  expect(root.textContent).toContain("Reading cards");
+  const button = root.querySelector<HTMLButtonElement>(".nc-cancel-button");
+  await poll({ ...run, status: "extracting" });
+  expect(root.querySelector(".nc-cancel-button")).toBe(button);
+  expect(roots).toHaveLength(1);
+  expect(sendMessage).toHaveBeenCalledTimes(5);
+  await poll({ status: "idle" });
+  expect(root.host.isConnected).toBe(false);
+  await poll({ ...run, status: "extracting" });
+  const cancel = roots[1]?.querySelector<HTMLButtonElement>(".nc-cancel-button");
+  expect(cancel).toBeTruthy();
+  cancel?.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sendMessage).toHaveBeenLastCalledWith({ type: "CANCEL_PAGE_OVERLAY_OPERATION", ...run });
+  expect(roots[1].textContent).toContain("Sync cancelled");
+  await poll({ status: "idle" });
   expect(document.getElementById("nextcard-sync-overlay")).toBeNull();
 });
 
-
-it("polls and cancels the offer run instead of rewards syncing", async () => {
-  vi.useFakeTimers();
-  let root: ShadowRoot | null = null;
-  const attach = Element.prototype.attachShadow;
-  vi.spyOn(Element.prototype, "attachShadow").mockImplementation(function (this: Element, options) {
-    root = attach.call(this, options);
-    return root;
-  });
-  let status = "waiting_for_login";
-  const sendMessage = vi.fn((_message: unknown, reply?: (response: { status: string }) => void) => {
-    reply?.({ status });
-    return Promise.resolve({ ok: true });
-  });
-  vi.stubGlobal("chrome", { runtime: { getURL: (path: string) => path, sendMessage } });
-  const overlay = await import("./overlay");
-  const controls = {
-    statusMessage: { type: "GET_PAGE_OVERLAY_STATUS", runId: "offer-run" },
-    cancelMessage: { type: "CANCEL_OFFER_OPERATION", runId: "offer-run" },
-  };
-  overlay.showOverlay("waiting_for_login", "citi", controls);
-  await vi.advanceTimersByTimeAsync(2_020);
-  expect(sendMessage).toHaveBeenCalledWith(controls.statusMessage, expect.any(Function));
-  function currentRoot() { if (!root) throw new Error("Missing overlay"); return root; }
-  expect(currentRoot().textContent).toContain("nextcard is waiting for you to sign in");
-  const cancel = currentRoot().querySelector(".nc-cancel-button");
-  if (!(cancel instanceof HTMLButtonElement)) throw new Error("Missing cancel control");
-  cancel.click();
-  await vi.advanceTimersByTimeAsync(2_000);
-  expect(sendMessage).toHaveBeenCalledWith(controls.cancelMessage);
-  expect(sendMessage).not.toHaveBeenCalledWith({ type: "CANCEL_SYNC", provider: "citi" });
-  overlay.showOverlay("waiting_for_login", "citi", controls);
-  await vi.advanceTimersByTimeAsync(20);
-  status = "awaiting_confirmation";
-  await vi.advanceTimersByTimeAsync(2_000);
-  expect(document.getElementById("nextcard-sync-overlay")).toBeNull();
-  overlay.showOverlay("waiting_for_login", "citi", controls);
-  await vi.advanceTimersByTimeAsync(20);
-  status = "idle";
-  await vi.advanceTimersByTimeAsync(2_000);
-  expect(document.getElementById("nextcard-sync-overlay")).toBeNull();
+it("keeps account confirmation and cancellation bound to the current attempt", async () => {
+  const { roots, poll, sendMessage } = await setup();
+  const run = { provider: "aa", kind: "rewards", operationId: "first", status: "account_check" };
+  await poll(run);
+  expect(roots[0].textContent).toContain("Continue sync in the sidebar");
+  expect(roots[0].textContent).not.toContain("read your data automatically");
+  const firstCancel = roots[0].querySelector<HTMLButtonElement>(".nc-cancel-button");
+  await poll({ ...run, operationId: "second", status: "mfa_challenge" });
+  expect(roots[0].host.isConnected).toBe(false);
+  expect(roots[1].textContent).toContain("Complete the security verification");
+  firstCancel?.click();
+  expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "CANCEL_PAGE_OVERLAY_OPERATION" }));
+  await poll({ status: "idle" });
+  expect(roots[1].host.isConnected).toBe(false);
 });

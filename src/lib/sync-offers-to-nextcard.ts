@@ -1,4 +1,3 @@
-import type { PortalOffer } from "../providers/bofa-offers";
 /**
  * Syncs enrolled merchant offers from the extension to the NextCard backend.
  *
@@ -10,6 +9,8 @@ import type { PortalOffer } from "../providers/bofa-offers";
  */
 
 import { z } from "zod";
+import { portalActionSchema } from "../providers/bofa-offers";
+import { countActiveOffers, type OfferCounts } from "./offer-counts";
 import { getAuth, getAuthGeneration } from "./auth";
 import {
   getCurrentHouseholdOperationScope,
@@ -108,7 +109,8 @@ export interface OfferSyncPayload {
   }>;
 }
 
-export type MerchantOfferSyncStatus = "enrolled" | "detected";
+const syncStatusSchema = z.enum(["enrolled", "detected"]);
+export type MerchantOfferSyncStatus = z.infer<typeof syncStatusSchema>;
 
 export interface CompleteOfferSnapshot {
   complete: true;
@@ -116,20 +118,29 @@ export interface CompleteOfferSnapshot {
   observedIssuerOfferIds: string[];
 }
 
-export interface CachedOffer {
-  portalAction?: PortalOffer["action"];
-  activationExpiresAt?: string | null;
-  issuerOfferId?: string;
-  merchantName: string;
-  offerValue: string | null;
-  cardName: string;
-  cardLastDigits: string | null;
-  expirationDate: string | null;
-  issuer: string;
-  rewardType: "percentage" | "flat_cash" | "points" | null;
-  rewardAmount: number | null;
-  status?: MerchantOfferSyncStatus;
-}
+const cachedOfferSchema = z.object({
+  portalAction: portalActionSchema.optional(),
+  activationExpiresAt: z.string().nullish(),
+  issuerOfferId: z.string().optional(),
+  merchantName: z.string(),
+  offerValue: z.string().nullable(),
+  cardName: z.string(),
+  cardLastDigits: z.string().nullable(),
+  expirationDate: z.string().nullable(),
+  issuer: z.string(),
+  rewardType: z.enum(["percentage", "flat_cash", "points"]).nullable(),
+  rewardAmount: z.number().nullable(),
+  status: syncStatusSchema.optional(),
+});
+
+export type CachedOffer = z.infer<typeof cachedOfferSchema>;
+const walletPullSchema = z.union([
+  z.object({
+    offers: z.array(cachedOfferSchema.extend({ merchantUrl: z.string().nullable() })),
+    offerRevision: z.string().min(1).optional(),
+  }),
+  z.object({ unchanged: z.literal(true), offerRevision: z.string().min(1) }),
+]);
 
 export type OfferUrlCache = Record<string, CachedOffer[]>;
 
@@ -414,6 +425,9 @@ async function postOfferSync(
           }
         : {}),
       activationCardIds,
+      // Return the write acknowledgement first. A Chase run can span many
+      // cards, but needs the wallet-wide shopping cache rebuilt only once.
+      ...(payload.issuer === "chase" ? { skipOfferMap: true } : {}),
       issuerCardId: issuerCardKey,
       legacyIssuerCardId: getLegacyIssuerCardId(payload.issuerCardId),
     }),
@@ -913,6 +927,75 @@ export async function retryPendingOfferSyncs(
   );
 }
 
+async function readWalletOffers(scope: HouseholdOperationScope | null, token: string, revision?: string) {
+  const endpoint = scope
+    ? `${__CONVEX_SITE_URL__}/extension/v2/offers-pull?${new URLSearchParams({
+        memberId: scope.memberId,
+        contextRevision: scope.contextRevision,
+        memberLifecycleVersion: String(scope.memberLifecycleVersion),
+      }).toString()}`
+    : `${__CONVEX_SITE_URL__}/extension/offers-pull`;
+  const url = revision
+    ? endpoint + (scope ? "&" : "?") + new URLSearchParams({ offerRevision: revision })
+    : endpoint;
+  const response = await fetch(url, {
+    method: "GET",
+    signal: AbortSignal.timeout(OFFER_SAVE_TIMEOUT_MS),
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "X-Nextcard-Offer-Sources": "portal",
+      ...(scope
+        ? {
+            "X-Nextcard-Extension-Version": chrome.runtime.getManifest().version,
+            "X-Nextcard-Protocol-Version": "2",
+          }
+        : {}),
+    },
+  });
+
+  if (!response.ok) return null;
+  const parsed = walletPullSchema.safeParse(await response.json());
+  return parsed.success ? parsed.data : null;
+}
+
+// Keep only aggregate numbers in worker memory, with the same auth and
+// household scope checks as the underlying full wallet read.
+let latestCounts: {
+  scope: HouseholdOperationScope | null;
+  generation: number;
+  started: number;
+  revision?: string;
+  counts: OfferCounts;
+} | null = null;
+
+function rememberCounts(scope: HouseholdOperationScope | null, generation: number, started: number,
+  counts: OfferCounts, revision?: string) {
+  if (!latestCounts || latestCounts.generation !== generation || latestCounts.started <= started) {
+    latestCounts = { scope, generation, started, counts, revision };
+  }
+  return counts;
+}
+
+export async function readOfferCounts(scope: HouseholdOperationScope | null, refresh: boolean) {
+  const generation = getAuthGeneration();
+  const auth = await getAuth();
+  if (!auth || !await offerSyncScopeIsCurrent(scope) || generation !== getAuthGeneration()) return null;
+  const started = Date.now();
+  const previous = latestCounts?.generation === generation
+    && (scope && latestCounts.scope ? householdOperationScopesMatch(scope, latestCounts.scope) : scope === latestCounts.scope)
+    ? latestCounts : null;
+  if (!refresh && previous && started - previous.started < 3 * 60_000) return previous.counts;
+  // Let the server revalidate the current wallet before transferring the
+  // entire offer list again. Never apply a revision from a different member.
+  const result = await readWalletOffers(scope, auth.token, previous?.revision ?? "initial");
+  if (!result || !await offerSyncScopeIsCurrent(scope) || generation !== getAuthGeneration()) return null;
+  // The server may renew an unchanged wallet's revision after re-indexing.
+  // Only reuse the scoped totals whose revision we actually sent.
+  const counts = "offers" in result ? countActiveOffers(result.offers)
+    : previous?.revision ? previous.counts : null;
+  return counts && rememberCounts(scope, generation, started, counts, result.offerRevision);
+}
+
 /** Pull offers from backend and rebuild both URL caches. Call on startup/re-auth. */
 export async function pullOfferUrlCache(
   scope: HouseholdOperationScope | null = null,
@@ -923,45 +1006,10 @@ export async function pullOfferUrlCache(
     if (!auth) return;
     if (!await offerSyncScopeIsCurrent(scope)) return;
 
-    const endpoint = scope
-      ? `${__CONVEX_SITE_URL__}/extension/v2/offers-pull?${new URLSearchParams({
-          memberId: scope.memberId,
-          contextRevision: scope.contextRevision,
-          memberLifecycleVersion: String(scope.memberLifecycleVersion),
-        }).toString()}`
-      : `${__CONVEX_SITE_URL__}/extension/offers-pull`;
-    const response = await fetch(endpoint, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${auth.token}`,
-        "X-Nextcard-Offer-Sources": "portal",
-        ...(scope
-          ? {
-              "X-Nextcard-Extension-Version": chrome.runtime.getManifest().version,
-              "X-Nextcard-Protocol-Version": "2",
-            }
-          : {}),
-      },
-    });
-
-    if (!response.ok) return;
-
-    const data = await response.json();
-    const offers: Array<{
-      portalAction?: CachedOffer["portalAction"];
-      activationExpiresAt?: string | null;
-      issuerOfferId?: string;
-      merchantName: string;
-      merchantUrl: string | null;
-      offerValue: string | null;
-      issuer: string;
-      cardName: string;
-      cardLastDigits: string | null;
-      expirationDate: string | null;
-      rewardType: "percentage" | "flat_cash" | "points" | null;
-      rewardAmount: number | null;
-      status?: MerchantOfferSyncStatus;
-    }> = data.offers ?? [];
+    const started = Date.now();
+    const result = await readWalletOffers(scope, auth.token);
+    if (!result || !("offers" in result)) return;
+    const { offers } = result;
 
     const enrolledCache: OfferUrlCache = {};
     const detectedCache: OfferUrlCache = {};
@@ -999,6 +1047,7 @@ export async function pullOfferUrlCache(
     const enrolledKey = getHouseholdScopedStorageKey(OFFER_URL_CACHE_KEY, scope);
     const detectedKey = getHouseholdScopedStorageKey(DETECTED_OFFER_URL_CACHE_KEY, scope);
     if (generation !== getAuthGeneration()) return;
+    rememberCounts(scope, generation, started, countActiveOffers(offers), result.offerRevision);
     await chrome.storage.local.set({
       [enrolledKey]: enrolledCache,
       [detectedKey]: detectedCache,

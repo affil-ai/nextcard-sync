@@ -58,6 +58,10 @@ const replySchema = z.object({
       phase: z.string(),
       reviewFinished: z.boolean().optional(),
       added: z.number(),
+      activatedIds: bofaPortalStateSchema.shape.activatedIds,
+      activationTimes: bofaPortalStateSchema.shape.activationTimes,
+      stopping: bofaPortalStateSchema.shape.stopping,
+      saveStatus: bofaPortalStateSchema.shape.saveStatus,
       failed: z.number().optional(),
       discovered: z.number().optional(),
       checked: z.number().optional(),
@@ -175,6 +179,11 @@ beforeEach(() => {
   registerBofaOffers();
 });
 
+async function stopCheck() {
+  const { state } = await send({ type: "BOFA_PORTAL_STATUS" });
+  return send({ type: "BOFA_PORTAL_CANCEL", runId: state?.runId });
+}
+
 async function ready() {
   await send({ type: "BOFA_PORTAL_CHECK" });
   await vi.waitFor(async () =>
@@ -255,7 +264,7 @@ describe("BofA portal operation boundaries", () => {
       limited=true;
       await send({type:"BOFA_PORTAL_CHECK"});
       await vi.advanceTimersByTimeAsync(0);
-      await send({type:"BOFA_PORTAL_CANCEL"});
+      await stopCheck();
       await vi.advanceTimersByTimeAsync(5000);
     } finally {vi.useRealTimers();}
     limited=false;
@@ -552,6 +561,64 @@ describe("BofA portal operation boundaries", () => {
       1,
     );
   });
+  it("stops during the eligibility recheck without issuing an activation or charging usage", async () => {
+    const { runId } = await ready();
+    const bridge = execute.getMockImplementation();
+    let release: (() => void) | undefined;
+    const reading = new Promise<void>((resolve) => { release = resolve; });
+    execute.mockClear().mockImplementation(async (args) => {
+      if (args.args[0] === "details") await reading;
+      return bridge?.(args);
+    });
+    await send({ type: "BOFA_PORTAL_ACTIVATE", runId, ids: ["2"] });
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(1));
+    await send({ type: "BOFA_PORTAL_CANCEL", runId });
+    release?.();
+    await vi.waitFor(() => expect(mocks.record).toHaveBeenCalledWith("fixture@example.com", expect.any(String), 0));
+    expect(execute.mock.calls.map(([a]) => a.args[0])).toEqual(["details"]);
+    expect((await send({ type: "BOFA_PORTAL_STATUS" })).state).toMatchObject({
+      phase: "cancelled", added: 0, reviewFinished: true, error: null,
+    });
+  });
+
+  it("stops after an issued activation, verifies and saves that one offer, and never starts the next", async () => {
+    const bridge = execute.getMockImplementation();
+    let finish: (() => void) | undefined;
+    const response = new Promise<void>((resolve) => { finish = resolve; });
+    execute.mockImplementation(async (args) => {
+      const [kind, , input] = args.args;
+      if (kind === "details" && input === "1") {
+        return [{ result: { portalId, status: 200, data: {
+          offer: { ...issuerOffer("2"), offer_id: "1", is_activated: false },
+        } } }];
+      }
+      if (kind === "activate") await response;
+      return bridge?.(args);
+    });
+    const { runId } = await ready();
+    vi.mocked(fetch).mockClear();
+    await send({ type: "BOFA_PORTAL_ACTIVATE", runId, ids: ["2", "1"] });
+    await vi.waitFor(() => expect(execute.mock.calls.some(([a]) => a.args[0] === "activate")).toBe(true));
+    const stop = await send({ type: "BOFA_PORTAL_CANCEL", runId });
+    expect(stop.state).toMatchObject({ phase: "activating", stopping: true, added: 0 });
+    finish?.();
+    await vi.waitFor(() => expect(mocks.record).toHaveBeenCalledWith("fixture@example.com", expect.any(String), 1));
+    const result = await send({ type: "BOFA_PORTAL_STATUS" });
+    expect(result.state).toMatchObject({
+      phase: "cancelled", added: 1, activatedIds: ["2"], error: null, saveStatus: "saved",
+    });
+    expect(execute.mock.calls.filter(([a]) => a.args[0] === "activate")).toHaveLength(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const body = vi.mocked(fetch).mock.calls[0]?.[1]?.body;
+    if (typeof body !== "string") throw new Error("Missing activation save");
+    const { batch } = z.object({ batch: z.object({ capturedAt: z.string() }) }).parse(JSON.parse(body));
+    expect(result.state?.activationTimes).toEqual([Date.parse(batch.capturedAt)]);
+    registerBofaOffers();
+    expect((await send({ type: "BOFA_PORTAL_STATUS" })).state).toMatchObject({
+      phase: "cancelled", added: 1, error: null, saveStatus: "saved",
+    });
+  });
+
   it("activates another subset after completion without rescanning or reactivating previous offers", async () => {
     let thirdActivated = false;
     const bridge = execute.getMockImplementation();
@@ -574,7 +641,7 @@ describe("BofA portal operation boundaries", () => {
       const started = await send({ type: "BOFA_PORTAL_ACTIVATE", runId: state.runId, ids: [id] });
       expect(started.ok).toBe(true);
       await vi.waitFor(async () => expect((await send({ type: "BOFA_PORTAL_STATUS" })).state?.phase).toBe("completed"));
-      expect((await send({ type: "BOFA_PORTAL_STATUS" })).state?.added).toBe(1);
+      expect((await send({ type: "BOFA_PORTAL_STATUS" })).state).toMatchObject({ added: 1, activatedIds: [id] });
     }
     expect(execute.mock.calls.filter(([args]) => args.args[0] === "activate").map(([args]) => args.args[2])).toEqual(["2", "3"]);
     expect((await send({ type: "BOFA_PORTAL_ACTIVATE", runId: state.runId, ids: ["2"] })).ok).toBe(false);
@@ -729,12 +796,33 @@ describe("BofA portal operation boundaries", () => {
       await send({type:"BOFA_PORTAL_CHECK"});
       await vi.advanceTimersByTimeAsync(0);
       expect((await send({type:"BOFA_PORTAL_STATUS"})).state?.phase).toBe("checking");
-      if (reason === "cancel") await send({type:"BOFA_PORTAL_CANCEL"});
+      if (reason === "cancel") await stopCheck();
       else mocks.generation++;
       await vi.advanceTimersByTimeAsync(60000);
       expect(execute.mock.calls.filter(([a])=>a.args[0]==="search")).toHaveLength(1);
       expect((await send({type:"BOFA_PORTAL_STATUS"})).state?.phase ?? null).toBe(reason === "cancel" ? "cancelled" : null);
     } finally { vi.useRealTimers(); }
+  });
+
+  it("keeps a cancelled eligibility check closed after late reads and a restart", async () => {
+    const bridge = execute.getMockImplementation();
+    let release: (() => void) | undefined;
+    const reading = new Promise<void>((resolve) => { release = resolve; });
+    execute.mockImplementation(async (args) => {
+      if (args.args[0] === "details") await reading;
+      return bridge?.(args);
+    });
+    await send({ type: "BOFA_PORTAL_CHECK" });
+    await vi.waitFor(() => expect(execute.mock.calls.some(([a]) => a.args[0] === "details")).toBe(true));
+    await stopCheck();
+    release?.();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const stopped = { phase: "cancelled", error: null, reviewFinished: true, added: 0 };
+    expect((await send({ type: "BOFA_PORTAL_STATUS" })).state).toMatchObject(stopped);
+    registerBofaOffers();
+    expect((await send({ type: "BOFA_PORTAL_STATUS" })).state).toMatchObject(stopped);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(mocks.reserve).not.toHaveBeenCalled();
   });
 
   it("does not let a cancelled cooldown overwrite a newer completed run", async () => {
@@ -747,9 +835,10 @@ describe("BofA portal operation boundaries", () => {
     try {
       await send({type:"BOFA_PORTAL_CHECK"});
       await vi.advanceTimersByTimeAsync(0);
-      await send({type:"BOFA_PORTAL_CANCEL"});
+      const stopped = await stopCheck();
       limited = false;
       const next = await send({type:"BOFA_PORTAL_CHECK"});
+      await send({ type: "BOFA_PORTAL_CANCEL", runId: stopped.state?.runId });
       await vi.advanceTimersByTimeAsync(60000);
       const saved = z.object({bofa_portal_operation:z.object({state:z.object({runId:z.string(),phase:z.string()})})})
         .parse(await chrome.storage.local.get("bofa_portal_operation"));
@@ -845,9 +934,12 @@ it("can stop the opening check before it starts scanning", async () => {
   let release: ((busy: boolean) => void) | undefined;
   const gate = new Promise<boolean>((resolve) => { release = resolve; });
   const engine = registerBofaOffers({ isOtherBusy: () => gate });
-  const opening = send({ type: "BOFA_PORTAL_CHECK" });
+  const opening = send({ type: "BOFA_PORTAL_CHECK", runId: "opening" });
   expect(engine.isBusy()).toBe(true);
-  await send({ type: "BOFA_PORTAL_CANCEL" });
+  await send({ type: "BOFA_PORTAL_CANCEL", runId: "stale" });
+  expect(engine.isBusy()).toBe(true);
+  await send({ type: "BOFA_PORTAL_CANCEL", runId: "opening" });
+  expect(engine.isBusy()).toBe(false);
   release?.(false);
   expect(await opening).toMatchObject({ ok: false, error: "BofA check cancelled." });
   expect(engine.isBusy()).toBe(false);
@@ -953,7 +1045,7 @@ it.each(["cancel", "account change"])("does not retry a transport failure after 
   try {
     await send({ type: "BOFA_PORTAL_CHECK" });
     await vi.advanceTimersByTimeAsync(0);
-    if (reason === "cancel") await send({ type: "BOFA_PORTAL_CANCEL" });
+    if (reason === "cancel") await stopCheck();
     else mocks.generation++;
     await vi.advanceTimersByTimeAsync(150000);
     expect(execute.mock.calls.filter(([args]) => args.args[0] === "search")).toHaveLength(1);

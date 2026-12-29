@@ -1,5 +1,6 @@
 import type { ProviderId, TravelSyncState } from "../lib/types";
-import type { HouseholdOperationScope } from "../lib/household-context";
+import { idleTravelSync, normalizeTravelSyncState } from "../lib/travel-sync";
+import { householdOperationScopesMatch, parseHouseholdOperationScope, type HouseholdOperationScope } from "../lib/household-context";
 
 export const TRAVEL_SYNC_STORAGE_KEY = "nextcard_travel_sync_v1";
 export const TRAVEL_SYNC_RESULT_FRESHNESS_MS = 60 * 60 * 1000;
@@ -18,7 +19,7 @@ interface TravelSyncCoordinatorOptions {
     scope: HouseholdOperationScope | null,
   ) => Promise<boolean | void>;
   startProvider: (providerId: ProviderId) => Promise<boolean>;
-  waitForCompletion: (providerId: ProviderId) => Promise<{ succeeded: boolean }>;
+  waitForCompletion: (providerId: ProviderId, stopped: () => boolean) => Promise<{ succeeded: boolean; skipped?: boolean }>;
   cancelProvider: (providerId: ProviderId) => Promise<void>;
   getCurrentScope?: () => Promise<HouseholdOperationScope | null>;
   now?: () => number;
@@ -31,13 +32,7 @@ interface PersistedTravelSyncState extends TravelSyncState {
 
 function idleState(): PersistedTravelSyncState {
   return {
-    status: "idle",
-    providerIds: [],
-    currentProviderId: null,
-    processedCount: 0,
-    failedCount: 0,
-    startedAt: null,
-    updatedAt: null,
+    ...idleTravelSync(),
     cancelRequested: false,
     scope: null,
   };
@@ -47,35 +42,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function normalizeScope(value: unknown): HouseholdOperationScope | null {
-  if (!isRecord(value)) return null;
-  if (
-    typeof value.accountScopeId !== "string"
-    || typeof value.memberId !== "string"
-    || typeof value.memberDisplayName !== "string"
-    || typeof value.memberLifecycleVersion !== "number"
-    || typeof value.contextRevision !== "string"
-  ) {
-    return null;
-  }
-  return {
-    accountScopeId: value.accountScopeId,
-    memberId: value.memberId,
-    memberDisplayName: value.memberDisplayName,
-    memberLifecycleVersion: value.memberLifecycleVersion,
-    contextRevision: value.contextRevision,
-  };
-}
-
 function scopesMatch(
   left: HouseholdOperationScope | null,
   right: HouseholdOperationScope | null,
 ) {
   if (!left || !right) return left === right;
-  return left.accountScopeId === right.accountScopeId
-    && left.memberId === right.memberId
-    && left.memberLifecycleVersion === right.memberLifecycleVersion
-    && left.contextRevision === right.contextRevision;
+  return householdOperationScopesMatch(left, right);
 }
 
 export function createTravelSyncCoordinator(
@@ -94,6 +66,7 @@ export function createTravelSyncCoordinator(
       currentProviderId: state.currentProviderId,
       processedCount: state.processedCount,
       failedCount: state.failedCount,
+      outcomes: state.outcomes,
       startedAt: state.startedAt,
       updatedAt: state.updatedAt,
     };
@@ -127,37 +100,11 @@ export function createTravelSyncCoordinator(
         const stored = await options.storage.get(TRAVEL_SYNC_STORAGE_KEY);
         const value = stored[TRAVEL_SYNC_STORAGE_KEY];
         if (isRecord(value)) {
-          const providerIds = Array.isArray(value.providerIds)
-            ? value.providerIds.filter(options.isProviderId)
-            : [];
-          const status = value.status === "running"
-            || value.status === "complete"
-            || value.status === "cancelled"
-            ? value.status
-            : "idle";
-          const processedCount = typeof value.processedCount === "number"
-            ? Math.max(0, Math.min(providerIds.length, Math.floor(value.processedCount)))
-            : 0;
-          const failedCount = typeof value.failedCount === "number"
-            ? Math.max(0, Math.min(processedCount, Math.floor(value.failedCount)))
-            : 0;
           state = {
-            status,
-            providerIds,
-            currentProviderId:
-              options.isProviderId(value.currentProviderId)
-                ? value.currentProviderId
-                : null,
-            processedCount,
-            failedCount,
-            startedAt: typeof value.startedAt === "string" ? value.startedAt : null,
-            updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : null,
+            ...normalizeTravelSyncState(value, options.isProviderId),
             cancelRequested: value.cancelRequested === true,
-            scope: normalizeScope(value.scope),
+            scope: parseHouseholdOperationScope(value.scope) ?? null,
           };
-          if (state.status === "running" && providerIds.length === 0) {
-            state = idleState();
-          }
         }
         hydrated = true;
       })().finally(() => {
@@ -200,10 +147,11 @@ export function createTravelSyncCoordinator(
       }
 
       let succeeded = false;
+      let skipped = false;
       try {
         const prepared = await options.prepareProvider?.(providerId, state.scope);
         if (generation !== runGeneration) return;
-        if (prepared === false) {
+        if (prepared === false || state.cancelRequested) {
           await finishCancelled();
           return;
         }
@@ -216,7 +164,11 @@ export function createTravelSyncCoordinator(
           return;
         }
         if (started) {
-          succeeded = (await options.waitForCompletion(providerId)).succeeded;
+          const result = await options.waitForCompletion(
+            providerId, () => generation !== runGeneration || state.cancelRequested,
+          );
+          succeeded = result.succeeded;
+          skipped = result.skipped === true;
         }
       } catch {
         succeeded = false;
@@ -226,6 +178,11 @@ export function createTravelSyncCoordinator(
       state = {
         ...state,
         processedCount: index + 1,
+        currentProviderId: state.providerIds[index + 1] ?? null,
+        outcomes: {
+          ...state.outcomes,
+          [providerId]: succeeded ? "synced" : skipped || state.cancelRequested ? "skipped" : "failed",
+        },
         failedCount: state.failedCount + (succeeded ? 0 : 1),
         updatedAt: new Date(options.now?.() ?? Date.now()).toISOString(),
       };
@@ -269,9 +226,9 @@ export function createTravelSyncCoordinator(
     return false;
   }
 
-  async function cancel() {
+  async function cancel(startedAt?: string | null) {
     await hydrate();
-    if (state.status !== "running") return publicState();
+    if (state.status !== "running" || (startedAt !== undefined && state.startedAt !== startedAt)) return publicState();
     const generation = runGeneration;
     state = {
       ...state,
@@ -306,18 +263,22 @@ export function createTravelSyncCoordinator(
       return publicState();
     },
 
-    async start(providerIds: ProviderId[]) {
+    async start(providerIds: ProviderId[], expectedScope?: HouseholdOperationScope | null) {
       await hydrate();
       if (state.status === "running") return publicState();
       const uniqueProviderIds = [...new Set(providerIds)];
       if (uniqueProviderIds.length === 0) return publicState();
-      const generation = runGeneration;
+      const previous = state;
       const scope = await options.getCurrentScope?.() ?? null;
-      if (generation !== runGeneration) return publicState();
+      if (state !== previous) return publicState();
+      if (expectedScope !== undefined && !scopesMatch(scope, expectedScope)) {
+        throw new Error("household_scope_changed");
+      }
       const now = new Date(options.now?.() ?? Date.now()).toISOString();
       state = {
         status: "running",
         providerIds: uniqueProviderIds,
+        outcomes: {},
         currentProviderId: uniqueProviderIds[0],
         processedCount: 0,
         failedCount: 0,

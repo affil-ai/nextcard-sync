@@ -194,7 +194,7 @@ function readAccountKey(product: Record<string, unknown>): string | null {
   return null;
 }
 
-function isCancelledProduct(product: Record<string, unknown>): boolean {
+function isInactiveProduct(product: Record<string, unknown>): boolean {
   const rawStatuses = [
     product.status,
     product.accountStatus,
@@ -207,7 +207,7 @@ function isCancelledProduct(product: Record<string, unknown>): boolean {
     .flatMap((status) => Array.isArray(status) ? status : [status])
     .some((status) => {
       const text = readString(status)?.toLowerCase();
-      return Boolean(text && (text.includes("cancel") || text.includes("closed")));
+      return Boolean(text && /cancel|closed|\binactive\b|^not[ _-]active$|^deactivated$/.test(text));
     });
 }
 
@@ -321,7 +321,7 @@ function amexApiFetch(url: string, options: { method: string; headers: Record<st
 }
 
 /** Inject products.js into the Amex page's MAIN world and read digitalData.products from localStorage */
-function injectAndReadProducts(): Promise<AmexCard[]> {
+function injectAndReadProducts(inactive: Set<string>): Promise<AmexCard[]> {
   return new Promise((resolve) => {
     chrome.runtime.sendMessage({ type: "AMEX_OFFERS_READ_PRODUCTS" }, (resp) => {
       if (chrome.runtime.lastError || !resp || !resp.products) resolve([]);
@@ -329,7 +329,10 @@ function injectAndReadProducts(): Promise<AmexCard[]> {
         const products = normalizeProductRecords(resp.products);
         const cards: AmexCard[] = products
           .filter((p) => {
-            return Boolean(readProductId(p)) && !isCancelledProduct(p);
+            const id = readProductId(p);
+            if (!id) return false;
+            if (isInactiveProduct(p)) inactive.add(id);
+            return !inactive.has(id);
           })
           .map((p) => ({
             id: readProductId(p) ?? "",
@@ -346,9 +349,9 @@ function injectAndReadProducts(): Promise<AmexCard[]> {
 // ── Card Discovery ─────────────────────────────────────────
 
 /** Primary: read digitalData.products from the Amex page (injected via MAIN world) */
-async function discoverCardsFromProducts(): Promise<AmexCard[]> {
+async function discoverCardsFromProducts(inactive: Set<string>): Promise<AmexCard[]> {
   try {
-    const cards = await injectAndReadProducts();
+    const cards = await injectAndReadProducts(inactive);
     return cards;
   } catch (e) {
     console.error("[NextCard Amex Offers] digitalData.products error:", e);
@@ -357,7 +360,7 @@ async function discoverCardsFromProducts(): Promise<AmexCard[]> {
 }
 
 /** Fallback: parse the dashboard HTML for Transit-encoded productsList */
-async function discoverCardsFromDashboard(): Promise<AmexCard[]> {
+async function discoverCardsFromDashboard(inactive: Set<string>): Promise<AmexCard[]> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
   try {
@@ -394,13 +397,16 @@ async function discoverCardsFromDashboard(): Promise<AmexCard[]> {
       const accountToken = match[1];
       if (cards.some((c) => c.id === accountToken)) continue;
 
-      const section = chunk.substring(match.index, match.index + 3000);
+      // A neighboring product may have a different status. Bound the lookup
+      // to this entry even when its display number or status is absent.
+      const section = chunk.slice(tokenPattern.lastIndex, match.index + 3000).split(/"[A-Z0-9]{10,20}",\["\^ "/, 1)[0];
 
       const descMatch = section.match(/"description","([^"]+)"/);
       const name = descMatch ? descMatch[1] : `Card ····${accountToken.slice(-4)}`;
 
       const statusMatch = section.match(/"account_status",\["([^"]+)"/);
-      if (statusMatch && statusMatch[1] === "Canceled") continue;
+      if (statusMatch && isInactiveProduct({ account_status: statusMatch[1] })) inactive.add(accountToken);
+      if (inactive.has(accountToken)) continue;
 
       const digitsMatch = section.match(/"display_account_number","(\d+)"/);
       const lastDigits = digitsMatch ? digitsMatch[1].slice(-5) : null;
@@ -423,9 +429,12 @@ async function discoverCardsFromDashboard(): Promise<AmexCard[]> {
 
 /** Try digitalData.products first, fall back to dashboard HTML parsing */
 async function discoverCards(): Promise<AmexCard[]> {
-  const productCards = await discoverCardsFromProducts();
-  const dashboardCards = await discoverCardsFromDashboard();
-  return mergeDiscoveredCards(productCards, dashboardCards);
+  // Both sources can list the same product. A stale fallback must not revive
+  // a card explicitly identified as inactive by the other source.
+  const inactive = new Set<string>();
+  const productCards = await discoverCardsFromProducts(inactive);
+  const dashboardCards = await discoverCardsFromDashboard(inactive);
+  return mergeDiscoveredCards(productCards.filter((card) => !inactive.has(card.id)), dashboardCards);
 }
 
 // ── Offer Listing ──────────────────────────────────────────

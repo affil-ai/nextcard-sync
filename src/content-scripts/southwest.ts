@@ -5,7 +5,7 @@
 
 import type { SouthwestLoyaltyData, LoginState } from "../lib/types";
 import { createContentScriptRunControl } from "../lib/content-script-run-control";
-import { showOverlay, updateOverlay, updateOverlayProgress, stopOverlayPoll } from "../lib/overlay";
+import { updateOverlayProgress } from "../lib/overlay";
 import { createLoginStateMonitor } from "../lib/login-state-monitor";
 import { summarizeSouthwestFlightCredits } from "../lib/southwest-flight-credits";
 
@@ -277,7 +277,6 @@ async function runExtraction(attemptId: string) {
   await runControl.sendMessage(attemptId, { type: "LOGIN_STATE", state: loginState });
 
   if (loginState === "logged_out" || loginState === "mfa_challenge") {
-    showOverlay("waiting_for_login", "southwest");
     await runControl.sendMessage(attemptId, {
       type: "STATUS_UPDATE",
       status: "waiting_for_login",
@@ -293,12 +292,9 @@ async function runExtraction(attemptId: string) {
     }
 
     if (loginState !== "logged_in") return;
-    // Stop the overlay poll — we're driving the overlay from here
-    stopOverlayPoll();
     await runControl.sendMessage(attemptId, { type: "LOGIN_STATE", state: "logged_in" });
   }
 
-  updateOverlay("extracting", "southwest");
   updateOverlayProgress("Reading points and A-List progress...");
   await waitForAccountContent(20000);
   await runControl.sleep(2000, attemptId);
@@ -342,30 +338,5 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-let syncActive = false;
-const monitor = createLoginStateMonitor({
-  provider: "southwest",
-  detectLoginState,
-  onStateChange(newState) {
-    if (!syncActive) return;
-    if (newState === "logged_in") {
-      updateOverlay("extracting", "southwest");
-    } else if (newState === "mfa_challenge") {
-      updateOverlay("mfa_challenge", "southwest");
-    } else {
-      updateOverlay("waiting_for_login", "southwest");
-    }
-  },
-});
+const monitor = createLoginStateMonitor({ provider: "southwest", detectLoginState });
 monitor.start();
-const initialState = monitor.getState();
-chrome.runtime.sendMessage({ type: "GET_PROVIDER_STATUS", provider: "southwest" }, (response) => {
-  const status = response?.status;
-  if (status === "extracting" || (status === "detecting_login" && initialState === "logged_in")) {
-    syncActive = true;
-    showOverlay("extracting", "southwest");
-  } else if ((status === "waiting_for_login" || status === "detecting_login") && initialState !== "logged_in") {
-    syncActive = true;
-    showOverlay("waiting_for_login", "southwest");
-  }
-});

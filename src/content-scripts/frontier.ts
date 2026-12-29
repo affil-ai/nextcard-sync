@@ -4,18 +4,23 @@
  */
 
 import type { FrontierLoyaltyData, LoginState } from "../lib/types";
+import { FRONTIER_PROFILE_UNAVAILABLE } from "../lib/travel-sync";
 import { createContentScriptRunControl } from "../lib/content-script-run-control";
-import { showOverlay, updateOverlay, updateOverlayProgress } from "../lib/overlay";
+import { updateOverlayProgress } from "../lib/overlay";
 import { createLoginStateMonitor } from "../lib/login-state-monitor";
 
 const runControl = createContentScriptRunControl("frontier");
 
 // ── Login detection ──────────────────────────────────────────
 
+function hasLoginPrompt() {
+  return isVisible(document.querySelector(".login-container.has-gray-background"))
+    || isVisible(document.querySelector('input[type="password"]'));
+}
+
 function detectLoginState(): LoginState {
-  const url = window.location.href.toLowerCase();
-  const loginContainer = document.querySelector(".login-container.has-gray-background");
-  const passwordInput = document.querySelector('input[type="password"]');
+  // A visible login modal always wins. Frontier leaves account-shell markup mounted behind it.
+  if (hasLoginPrompt()) return "logged_out";
   const headerText = getHeaderText();
   const hasAuthenticatedGreeting = /hi,\s*.+\|\s*[\d,]+\s*mi\./i.test(headerText);
   const hasVisibleLogoutButton = Array.from(document.querySelectorAll("button, a")).some((element) => {
@@ -26,49 +31,11 @@ function detectLoginState(): LoginState {
   const memberNumber = normalizeText(document.querySelector(".member-number")?.textContent);
   const hasVisibleMemberNumber = /^member\s*#:\s*\d{6,}$/i.test(memberNumber) && isVisible(document.querySelector(".member-number"));
 
-  // A visible login modal always wins. Frontier leaves account-shell markup mounted behind it.
-  if (isVisible(loginContainer) || isVisible(passwordInput)) {
-    return "logged_out";
-  }
-
   if (hasAuthenticatedGreeting || hasVisibleLogoutButton || hasVisibleMemberNumber) {
     return "logged_in";
   }
 
-  // The profile page is the stable post-login destination, but only after authenticated markers appear.
-  if (url.includes("/frontiermiles/profile") && document.querySelector(".user-logged-in")) {
-    return "unknown";
-  }
-
   return "unknown";
-}
-
-// ── Wait for content to render ───────────────────────────────
-
-function waitForSelector(selector: string, maxWaitMs = 15000): Promise<Element | null> {
-  return new Promise((resolve) => {
-    const existing = document.querySelector(selector);
-    if (existing) {
-      resolve(existing);
-      return;
-    }
-
-    const timeout = setTimeout(() => {
-      observer.disconnect();
-      resolve(null);
-    }, maxWaitMs);
-
-    const observer = new MutationObserver(() => {
-      const el = document.querySelector(selector);
-      if (el) {
-        observer.disconnect();
-        clearTimeout(timeout);
-        resolve(el);
-      }
-    });
-
-    observer.observe(document.body, { childList: true, subtree: true });
-  });
 }
 
 // ── Helpers ──────────────────────────────────────────────────
@@ -269,7 +236,6 @@ async function runExtraction(attemptId: string) {
   await runControl.sendMessage(attemptId, { type: "LOGIN_STATE", state: loginState });
 
   if (loginState === "logged_out" || loginState === "mfa_challenge") {
-    showOverlay("waiting_for_login", "frontier");
     await runControl.sendMessage(attemptId, {
       type: "STATUS_UPDATE",
       status: "waiting_for_login",
@@ -279,16 +245,31 @@ async function runExtraction(attemptId: string) {
     return;
   }
 
-  updateOverlay("extracting", "frontier");
   updateOverlayProgress("Reading miles and status...");
-  await waitForSelector(".member-container, .loyalty-tile, .user-logged-in .user-name", 20000);
-  // Frontier account tiles hydrate after the shell appears, so give them a short buffer.
-  await runControl.sleep(3000, attemptId);
-
+  // The greeting and placeholder tiles can both arrive before the profile.
+  // Keep Frontier’s hydration buffer and stop promptly on a login prompt or cancellation.
+  const deadline = Date.now() + 20_000;
+  let firstTileAt: number | undefined;
+  while (Date.now() < deadline && !hasLoginPrompt()) {
+    if (document.querySelector(".loyalty-tile")) {
+      firstTileAt ??= Date.now();
+      if (Date.now() - firstTileAt >= 3000 && hasAuthenticatedData(scrapeAccountPage())) break;
+    }
+    await runControl.sleep(500, attemptId);
+  }
   runControl.throwIfCancelled(attemptId);
+  const currentLogin = detectLoginState();
   const data = scrapeAccountPage();
-  if (!hasAuthenticatedData(data)) {
-    showOverlay("waiting_for_login", "frontier");
+  if (currentLogin === "logged_in" && !hasAuthenticatedData(data)) {
+    await runControl.sendMessage(attemptId, {
+      type: "STATUS_UPDATE",
+      status: "error",
+      data: null,
+      error: FRONTIER_PROFILE_UNAVAILABLE,
+    });
+    return;
+  }
+  if (currentLogin === "logged_out" || currentLogin === "mfa_challenge" || !hasAuthenticatedData(data)) {
     await runControl.sendMessage(attemptId, {
       type: "STATUS_UPDATE",
       status: "waiting_for_login",
@@ -313,7 +294,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       return true;
     }
     runControl.beginAttempt(message.attemptId);
-    runExtraction(message.attemptId);
+    const attemptId = message.attemptId;
+    void runExtraction(attemptId).catch(async () => {
+      if (!runControl.isAttemptActive(attemptId)) return;
+      await runControl.sendMessage(attemptId, {
+        type: "STATUS_UPDATE", status: "error", data: null,
+        error: "Couldn’t read your Frontier profile. Try again.",
+      }).catch(() => {});
+    });
     sendResponse({ ok: true });
   }
   if (message.type === "GET_LOGIN_STATE") {
@@ -322,30 +310,5 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-let syncActive = false;
-const monitor = createLoginStateMonitor({
-  provider: "frontier",
-  detectLoginState,
-  onStateChange(newState) {
-    if (!syncActive) return;
-    if (newState === "logged_in") {
-      updateOverlay("extracting", "frontier");
-    } else if (newState === "mfa_challenge") {
-      updateOverlay("mfa_challenge", "frontier");
-    } else {
-      updateOverlay("waiting_for_login", "frontier");
-    }
-  },
-});
+const monitor = createLoginStateMonitor({ provider: "frontier", detectLoginState });
 monitor.start();
-const initialState = monitor.getState();
-chrome.runtime.sendMessage({ type: "GET_PROVIDER_STATUS", provider: "frontier" }, (response) => {
-  const status = response?.status;
-  if (status === "extracting" || (status === "detecting_login" && initialState === "logged_in")) {
-    syncActive = true;
-    showOverlay("extracting", "frontier");
-  } else if ((status === "waiting_for_login" || status === "detecting_login") && initialState !== "logged_in") {
-    syncActive = true;
-    showOverlay("waiting_for_login", "frontier");
-  }
-});

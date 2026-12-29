@@ -1,10 +1,16 @@
 import type { BofaOffersSetupState, OffersSetupIssuer } from "./offers-setup";
 import { isOffersSetupIssuer } from "./offers-setup";
-import { OfferReview } from "./offer-review";
+import { chaseBonusCardDigits, describeChaseBonuses, type ChaseBonusResult } from "../contracts/chase-bonus";
+import { FREE_MONTHLY_OFFER_ACTIVATION_LIMIT } from "../lib/offer-activation-usage";
+import { offerCountsSchema, type OfferCounts } from "../lib/offer-counts";
+import { OfferReview, reviewableOfferCount } from "./offer-review";
+import { renderOfferCardLabel, renderOfferPicker } from "./offer-picker";
 import { forwardAnalyticsError, installGlobalErrorReporting } from "../lib/analytics-events";
 installGlobalErrorReporting(window, "popup", forwardAnalyticsError);
 const offerReview = new OfferReview();
 import { WELCOME_PAGE_PATH } from "../lib/welcome";
+import { openDashboard } from "../lib/dashboard-navigation";
+import { listenForGuidance } from "./sidebar-guidance";
 import type {
   ExtensionRewardsSummary,
   ExtensionProfile,
@@ -15,20 +21,18 @@ import type {
 } from "../lib/types";
 import {
   getOfferOperationStatusText,
+  savedOfferActivation,
   getChaseOfferProgressText,
   getAmexOfferProgressText,
-  getOfferPostEnrollmentNextStep,
   getOfferSaveStatusText,
-  isOfferCompletionContinuing,
   isOfferIssuer,
-  isOfferOperationActive,
   isOfferResultFresh,
   normalizeOfferOperationSnapshot,
   type OfferIssuer,
   type OfferOperationCard,
   type OfferOperationSnapshot,
 } from "../lib/offer-operation";
-import { homeElements, authElements, views, onboardingElements, consentElements, footerElements } from "./dom";
+import { homeElements, authElements, views, onboardingElements, consentElements, footerElements, travelElements } from "./dom";
 import { createAirlineRenderers } from "./renderers/airlines";
 import { createBankRenderers } from "./renderers/banks";
 import { createHotelRenderers } from "./renderers/hotels";
@@ -37,12 +41,10 @@ import {
   loadInitialPopupState,
   loadOnboardingFlags,
   pollPopupSnapshot,
-  cancelTravelSync,
   resetTravelSyncStatus,
   startProviderSync,
   setDisplayedHouseholdScope,
   getDisplayedHouseholdScope,
-  startTravelSync,
   subscribeToOnboardingFlags,
   subscribeToRewardsSummaries,
 } from "./state";
@@ -52,13 +54,14 @@ import {
   getOnboardingCompletionAction,
 } from "./onboarding";
 import { createHomeRenderer } from "./home/render-home";
+import { createTravelSyncView } from "./home/travel-sync";
 import { placeSyncConfirmation } from "./home/sync-confirmation";
-import type { RewardsSyncAllState } from "./home/home-state";
+import { idleTravelSync } from "../lib/travel-sync";
 import {
   getOffersSetupCompletedStorageKey,
   getOffersSetupState,
-  isOffersSetupComplete,
 } from "./offers-setup";
+import { HOUSEHOLD_CONTEXT_STORAGE_KEY, HOUSEHOLD_SELECTED_MEMBER_STORAGE_KEY } from "../lib/household-context";
 import type {
   HouseholdExtensionContext,
   HouseholdExtensionMember,
@@ -82,10 +85,13 @@ const SIGNED_OUT_CONFIRMATION_POLLS = 3;
 const NEXTCARD_AUTH_WAIT_TIMEOUT_MS = 45_000;
 const OFFER_ACTIVATION_USAGE_REFRESH_MS = 3 * 60 * 1000;
 const activeOfferRunIds = new Map<OfferIssuer, string>();
-const advancedAfterEnrollmentRunIds = new Set<string>();
-// The dashboard's "Recently added" sort puts the offers just activated at the top.
-const RECENTLY_ADDED_OFFERS_URL = `https://www.nextcard.com/dashboard/offers?sort=${encodeURIComponent(JSON.stringify([{ id: "recent", desc: true }]))}`;
 let renderedAccountKey: string | null = null;
+let offerPollSequence = 0;
+let lastOfferPoll = 0;
+let walletRevision = 0;
+let submittingRunId: string | null = null;
+let focusedOutcomeId: string | null = null;
+let backgroundActivationId: string | null = null;
 let destinationRestored = false;
 let offerActivationUsage: {
   used: number;
@@ -238,7 +244,10 @@ function setHouseholdSyncButtonsEnabled(
   }
 }
 
+let householdReadSequence = 0;
 async function refreshHouseholdUi() {
+  const sequence = ++householdReadSequence;
+  const revision = walletRevision;
   let response: unknown;
   try {
     response = await chrome.runtime.sendMessage({
@@ -247,6 +256,7 @@ async function refreshHouseholdUi() {
   } catch {
     return false;
   }
+  if (revision !== walletRevision || sequence !== householdReadSequence) return false;
   const availability = isHouseholdPopupState(response)
     ? getHouseholdSyncAvailability(response.context, response.selectedMemberId)
     : null;
@@ -254,8 +264,14 @@ async function refreshHouseholdUi() {
     isHouseholdPopupState(response) ? response.context : null,
     isHouseholdPopupState(response) ? response.selectedMemberId : null,
   );
+  refreshActiveOfferCounts();
+  primaryWallet = isHouseholdPopupState(response)
+    && (response.context.members.some((member) => member.id === response.selectedMemberId && member.isPrimary)
+      || !response.context.householdActivated && !response.selectedMemberId);
+  renderChaseBonus(latestProviderStates?.chase ?? null, primaryWallet);
   if (!availability?.householdVisible || !isHouseholdPopupState(response)) {
     displayedConfirmation = null;
+    document.getElementById("profileSettings")?.setAttribute("hidden", "");
     if (householdSyncTarget) householdSyncTarget.hidden = true;
     if (householdProfileActions) householdProfileActions.hidden = true;
     if (householdSyncConfirmation) householdSyncConfirmation.hidden = true;
@@ -271,25 +287,49 @@ async function refreshHouseholdUi() {
     return false;
   }
 
-  if (householdSyncTarget) householdSyncTarget.hidden = false;
-  if (householdProfileActions) householdProfileActions.hidden = false;
+  // Keep the primary wallet in the account menu. Missing selections and
+  // non-primary destinations stay visible before any data can be written.
+  const needsTarget = !primaryWallet;
+  const settings = document.getElementById("profileSettings");
+  const inline = document.getElementById("profileNotice");
+  const destination = needsTarget ? inline : settings;
+  if (settings) settings.hidden = needsTarget;
+  if (householdSyncTarget && householdProfileActions && destination) {
+    if (householdSyncTarget.parentElement !== destination) destination.append(householdSyncTarget, householdProfileActions);
+    householdSyncTarget.hidden = false;
+    householdProfileActions.hidden = false;
+  }
   if (householdMemberSelect) {
-    householdMemberSelect.replaceChildren();
-    if (response.selectedMemberId === null) {
-      const placeholder = document.createElement("option");
-      placeholder.value = "";
-      placeholder.textContent = "Choose a profile";
-      placeholder.disabled = true;
-      placeholder.selected = true;
-      householdMemberSelect.appendChild(placeholder);
+    const choices = response.context.members.map((member) => ({
+      id: member.id,
+      label: getHouseholdMemberLabel(member, response.context.members),
+    }));
+    // A background refresh must not interrupt keyboard navigation in an open picker.
+    const offset = response.selectedMemberId === null ? 1 : 0;
+    const options = householdMemberSelect.options;
+    if (options.length !== choices.length + offset ||
+        (offset === 1 && options[0]?.value !== "") ||
+        choices.some(({ id, label }, index) => {
+          const option = options[index + offset];
+          return option?.value !== id || option.textContent !== label;
+        })) {
+      householdMemberSelect.replaceChildren();
+      if (response.selectedMemberId === null) {
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = "Choose a profile";
+        placeholder.disabled = true;
+        householdMemberSelect.appendChild(placeholder);
+      }
+      for (const { id, label } of choices) {
+        const option = document.createElement("option");
+        option.value = id;
+        option.textContent = label;
+        householdMemberSelect.appendChild(option);
+      }
     }
-    for (const member of response.context.members) {
-      const option = document.createElement("option");
-      option.value = member.id;
-      option.textContent = getHouseholdMemberLabel(member, response.context.members);
-      option.selected = member.id === response.selectedMemberId;
-      householdMemberSelect.appendChild(option);
-    }
+    const selected = response.selectedMemberId ?? "";
+    if (householdMemberSelect.value !== selected) householdMemberSelect.value = selected;
     householdMemberSelect.disabled = householdConfirmationBusy || householdSwitchInFlight;
   }
   const help = document.getElementById("householdSyncTargetHelp");
@@ -394,6 +434,9 @@ async function refreshHouseholdUi() {
 householdMemberSelect?.addEventListener("change", async () => {
   householdMemberSelect.disabled = true;
   householdSwitchInFlight = true;
+  if (syncTabPanel) syncTabPanel.inert = true;
+  if (toolsTabPanel) toolsTabPanel.inert = true;
+  document.getElementById("homeView")?.setAttribute("aria-busy", "true");
   if (householdProfileRefreshStatus) householdProfileRefreshStatus.textContent = "Switching profile…";
   try {
     const result = await chrome.runtime.sendMessage({
@@ -401,8 +444,11 @@ householdMemberSelect?.addEventListener("change", async () => {
       memberId: householdMemberSelect.value,
     });
     if (!result?.ok) throw new Error(result?.error ?? "Could not switch wallets.");
+    resetOfferAccountUi();
+    latestProviderStates = null;
     await refreshHouseholdUi();
     await refreshPopupState();
+    document.querySelector(".user-menu")?.removeAttribute("open");
     if (householdProfileRefreshStatus) householdProfileRefreshStatus.textContent = "Profile switched. Provider sign-ins are unchanged.";
   } catch (error) {
     console.error("[NextCard Popup] Household wallet switch failed:", error);
@@ -411,6 +457,9 @@ householdMemberSelect?.addEventListener("change", async () => {
     await refreshHouseholdUi();
   } finally {
     householdSwitchInFlight = false;
+    if (syncTabPanel) syncTabPanel.inert = false;
+    if (toolsTabPanel) toolsTabPanel.inert = false;
+    document.getElementById("homeView")?.removeAttribute("aria-busy");
     householdMemberSelect.disabled = householdConfirmationBusy;
   }
 });
@@ -418,7 +467,7 @@ householdMemberSelect?.addEventListener("change", async () => {
 refreshHouseholdProfiles?.addEventListener("click", async () => {
   if (!(refreshHouseholdProfiles instanceof HTMLButtonElement)) return;
   refreshHouseholdProfiles.disabled = true;
-  refreshHouseholdProfiles.textContent = "Refreshing…";
+  refreshHouseholdProfiles.setAttribute("aria-busy", "true");
   if (householdProfileRefreshStatus) householdProfileRefreshStatus.textContent = "";
   try {
     const refreshed = await refreshHouseholdUi();
@@ -428,7 +477,7 @@ refreshHouseholdProfiles?.addEventListener("click", async () => {
       : "Could not refresh profiles. Try again.";
   } finally {
     refreshHouseholdProfiles.disabled = false;
-    refreshHouseholdProfiles.textContent = "Refresh profiles";
+    refreshHouseholdProfiles.removeAttribute("aria-busy");
   }
 });
 
@@ -444,37 +493,49 @@ householdSyncCorrection?.addEventListener("click", async () => {
   householdSyncConfirmation?.focus();
 });
 
+function setConfirmationBusy(busy: boolean) {
+  householdConfirmationBusy = busy;
+  if (householdSyncConfirmationCancel) householdSyncConfirmationCancel.disabled = busy;
+  if (householdSyncConfirmationConfirm) householdSyncConfirmationConfirm.disabled = busy;
+  if (householdSyncCorrection) householdSyncCorrection.disabled = busy;
+  if (householdMemberSelect) householdMemberSelect.disabled = busy || householdSwitchInFlight;
+  if (busy && !travelElements.panel.hidden) travelElements.exit.disabled = true;
+  if (!busy) renderRewardsSyncAllState();
+}
+
 householdSyncConfirmationCancel?.addEventListener("click", async () => {
   if (correctionReviewOperationId) {
     correctionReviewOperationId = null;
     await refreshHouseholdUi();
     return;
   }
-  householdSyncConfirmationCancel.disabled = true;
+  if (!displayedConfirmation?.operationId || householdConfirmationBusy) return;
+  const operationId = displayedConfirmation.operationId;
+  setConfirmationBusy(true);
   try {
-    await chrome.runtime.sendMessage({
-      type: "CANCEL_HOUSEHOLD_SYNC_CONFIRMATION",
-    });
+    const result = await chrome.runtime.sendMessage({ type: "CANCEL_HOUSEHOLD_SYNC_CONFIRMATION", operationId });
     await refreshHouseholdUi();
     await refreshPopupState();
+    if (!result?.ok) throw new Error();
+  } catch {
+    if (householdSyncConfirmationText && displayedConfirmation?.operationId === operationId) {
+      householdSyncConfirmationText.textContent = "Couldn’t cancel the account check. Try again.";
+    }
   } finally {
-    householdSyncConfirmationCancel.disabled = false;
+    setConfirmationBusy(false);
   }
 });
 
 householdSyncConfirmationConfirm?.addEventListener("click", async () => {
+  if (!displayedConfirmation?.operationId || householdConfirmationBusy) return;
   let keepConfirmDisabled = false;
-  householdConfirmationBusy = true;
-  householdSyncConfirmationConfirm.disabled = true;
-  if (householdSyncConfirmationCancel) {
-    householdSyncConfirmationCancel.disabled = true;
-  }
-  if (householdSyncCorrection) householdSyncCorrection.disabled = true;
-  if (householdMemberSelect) householdMemberSelect.disabled = true;
+  setConfirmationBusy(true);
   try {
     const result = await chrome.runtime.sendMessage({
       type: "CONFIRM_HOUSEHOLD_SYNC",
-      ...(correctionReviewOperationId ? { correctProfile: true, operationId: correctionReviewOperationId } : {}),
+      operationId: displayedConfirmation.operationId,
+      ...(displayedConfirmation.manualConversionRequired ? { manualConversionRequired: true } : {}),
+      ...(correctionReviewOperationId ? { correctProfile: true } : {}),
     });
     await refreshHouseholdUi();
     if (result?.manualConversionRequired) {
@@ -503,18 +564,43 @@ householdSyncConfirmationConfirm?.addEventListener("click", async () => {
         : "Could not save this sync. Please try again.";
     }
   } finally {
-    householdConfirmationBusy = false;
-    householdSyncConfirmationConfirm.disabled = keepConfirmDisabled;
-    if (householdSyncCorrection) householdSyncCorrection.disabled = false;
-    if (householdMemberSelect) householdMemberSelect.disabled = false;
-    if (householdSyncConfirmationCancel) {
-      householdSyncConfirmationCancel.disabled = false;
-    }
+    setConfirmationBusy(false);
+    if (keepConfirmDisabled) householdSyncConfirmationConfirm.disabled = true;
   }
 });
 
+// Keep the result of just this activation visible while the member views
+// Rewards. Old history or background discovery must never signal a new save.
+function renderOfferTabStatus() {
+  const note = document.getElementById("offerTabStatus");
+  if (!note) return;
+  let status = "";
+  if (offersFirstUiEnabled && activeDestination === "rewards") {
+    const { active, history } = latestOfferSnapshot;
+    const runs = Object.values(history);
+    const pending = active?.phase === "adding" ? active
+      : runs.find((run) => run.added > 0 && run.saveStatus === "saving");
+    const result = pending ?? runs.find((run) => run.runId === backgroundActivationId);
+    backgroundActivationId = result?.runId ?? null;
+    if (result) {
+      status = result.phase === "adding" ? result.verifying ? "Verifying" : "Activating"
+        : result.saveStatus === "saving" ? "Saving"
+        : result.saveStatus === "queued_for_retry" ? "Pending"
+        : result.phase === "completed" && result.saveStatus === "saved" && result.added > 0
+          && !result.unverified && !result.failed ? "Saved" : "Review";
+    }
+  } else {
+    backgroundActivationId = null;
+  }
+  const text = status ? " · " + status : "";
+  if (note.textContent !== text) note.textContent = text;
+}
+
 function setDestination(destination: "offers" | "rewards", options: { persist?: boolean } = {}) {
+  const changed = activeDestination !== destination;
   activeDestination = destination;
+  renderOfferTabStatus();
+  if (changed) document.documentElement.scrollTop = 0;
   tabBar?.setAttribute("data-active", destination);
   tabBar?.querySelectorAll(".tab-btn").forEach((button) => {
     const selected = button.getAttribute("data-tab") === destination;
@@ -558,73 +644,6 @@ function findOfferToolCardBySelectValue<T extends { id: string }>(
   if (directMatch) return directMatch;
   const indexMatch = value.match(/^card-(\d+)$/);
   return indexMatch ? cards[Number(indexMatch[1])] : undefined;
-}
-
-function renderOfferCardChoices(options: {
-  issuer: "amex" | "chase" | "citi";
-  cards: OfferToolCard[];
-  counts: Record<string, number>;
-  select: HTMLSelectElement | null;
-  selectWrap: HTMLElement | null;
-  runButton: HTMLButtonElement | null;
-  refreshing?: boolean;
-}) {
-  if (!offersFirstUiEnabled || !options.selectWrap || options.cards.length === 0) return;
-  let container = document.getElementById(`${options.issuer}OfferCardChoices`);
-  if (!container) {
-    container = document.createElement("div");
-    container.id = `${options.issuer}OfferCardChoices`;
-    container.className = "offer-card-choices";
-    options.selectWrap.insertAdjacentElement("beforebegin", container);
-  }
-  const fingerprint = JSON.stringify([options.cards, options.counts, options.refreshing === true]);
-  if (container.dataset.cardsFingerprint === fingerprint) return;
-  container.dataset.cardsFingerprint = fingerprint;
-  container.innerHTML = "";
-  options.selectWrap.style.display = "none";
-
-  const selectCard = (cardId: string, button: HTMLButtonElement) => {
-    if (options.select) {
-      options.select.value = cardId;
-      options.select.dispatchEvent(new Event("change", { bubbles: true }));
-    }
-    container?.querySelectorAll("button").forEach((candidate) => {
-      candidate.classList.toggle("selected", candidate === button);
-      candidate.setAttribute("aria-pressed", String(candidate === button));
-    });
-    const count = options.counts[cardId];
-    if (options.runButton && !offersFirstUiEnabled) {
-      options.runButton.textContent =
-        typeof count === "number" && count > 0
-          ? `Add ${count} to this card`
-          : "Choose offers to activate";
-      options.runButton.disabled = count === 0;
-    }
-  };
-
-  const initialCardId = options.cards.some((card) => card.id === options.select?.value)
-    ? options.select?.value
-    : options.cards[0]?.id;
-  options.cards.forEach((card) => {
-    const count = options.counts[card.id];
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "offer-card-choice";
-    const selected = card.id === initialCardId;
-    button.setAttribute("aria-pressed", String(selected));
-    button.innerHTML = `
-      <span class="offer-card-choice-copy">
-        <span class="offer-card-choice-name">${escapeHtml(card.name)}</span>
-        <span class="offer-card-choice-meta">
-          ${card.lastDigits ? `<span class="offer-card-choice-digits">•••• ${escapeHtml(card.lastDigits)}</span>` : ""}
-          <strong>${typeof count === "number" ? `${count} ${count === 1 ? "offer" : "offers"}` : options.refreshing ? "Checking…" : "Offers unavailable"}</strong>
-        </span>
-      </span>
-    `;
-    button.addEventListener("click", () => selectCard(card.id, button));
-    container?.appendChild(button);
-    if (selected) selectCard(card.id, button);
-  });
 }
 
 function escapeHtml(value: string) {
@@ -742,6 +761,11 @@ async function beginTrackedOfferCheck(
       renderOfferWritesUnavailable();
       return;
     }
+    if (error === "open_failed" || error === "account_scope_unavailable" || !response) {
+      renderOfferActivityMessage(`Couldn’t check ${offerIssuerNames[issuer]}`,
+        error === "account_scope_unavailable" ? "Refresh profiles and choose whose wallet to sync." : "Check that you’re signed in, then try again.");
+      return;
+    }
     const activeIssuer = response?.busy ? offerIssuerNames[response.busy] : "another issuer";
     renderOfferActivityMessage(
       `Finish or stop ${activeIssuer} first`,
@@ -756,8 +780,9 @@ async function beginTrackedOfferCheck(
 
 function requestOfferCheck(issuer: OffersSetupIssuer, action: () => void) {
   const execute = () => {
+    document.getElementById("offersSetupMilestone")?.setAttribute("hidden", "");
     if (!householdOfferWritesEnabled) { renderOfferWritesUnavailable(); return; }
-    const bofaBusy = bofaOffersSetup.pending || bofaOffersSetup.state?.phase === "checking" || bofaOffersSetup.state?.phase === "activating";
+    const bofaBusy = isBofaOffersBusy();
     const sharedBusy = latestOfferSnapshot.active && latestOfferSnapshot.active.phase !== "ready_to_add";
     if ((issuer === "bofa" && sharedBusy) || (issuer !== "bofa" && bofaBusy)) {
       renderOfferActivityMessage("Finish or stop the current check first", "Only one offer check can run at a time.");
@@ -807,7 +832,7 @@ async function startTrackedEnrollment(
   total: number | null,
   options: { addMatchingOffersAcrossCards?: boolean; selectedOfferIdsByCard?: Record<string, string[]>; runId?: string } = {},
 ): Promise<"started" | "limit_reached" | "writes_disabled" | "failed"> {
-  if (!householdOfferWritesEnabled) {
+  if (!householdOfferWritesEnabled || householdSwitchInFlight) {
     renderOfferWritesUnavailable();
     return "writes_disabled";
   }
@@ -1010,6 +1035,7 @@ function showOfferRunUnavailableDialog(issuer: OfferIssuer, runId: string) {
 
 function closeOfferConfirmation(options: { restoreFocus: boolean }) {
   document.getElementById("offerConfirmModal")?.classList.remove("visible");
+  document.getElementById("offerConfirmCards")?.replaceChildren();
   if (options.restoreFocus) offerConfirmationTrigger?.focus();
   offerConfirmationTrigger = null;
 }
@@ -1050,9 +1076,10 @@ function showAmexMultiEnrollDisclaimer(button: HTMLButtonElement) {
 function confirmOfferEnrollment(button: HTMLButtonElement) {
   const modal = document.getElementById("offerConfirmModal");
   const title = document.getElementById("offerConfirmTitle");
+  const cardList = document.getElementById("offerConfirmCards");
   const body = document.getElementById("offerConfirmBody");
-  const continueButton = document.getElementById("offerConfirmContinue") as HTMLButtonElement | null;
-  if (!modal || !title || !body || !continueButton) return;
+  const continueButton = document.getElementById("offerConfirmContinue");
+  if (!modal || !title || !cardList || !body || !(continueButton instanceof HTMLButtonElement)) return;
 
   const config = {
     chaseOffersRunBtn: {
@@ -1098,9 +1125,8 @@ function confirmOfferEnrollment(button: HTMLButtonElement) {
   const issuer: OfferIssuer = button.id.startsWith("chase") ? "chase" : button.id.startsWith("amex") ? "amex" : "citi";
   const state = latestOfferSnapshot.active;
   const selectedCards = state?.issuer === issuer ? state.cards.filter((card) => config.bulk
-    ? (card.availableCount ?? 0) > 0 : card.key === select?.value) : [];
-  const ids = Object.fromEntries(selectedCards.map((card) => [card.key, config.bulk
-    ? card.offers?.map((offer) => offer.id) ?? [] : offerReview.selected(state?.runId ?? "", card)]));
+    ? offerReview.selected(state.runId, card).length > 0 : card.key === select?.value) : [];
+  const ids = Object.fromEntries(selectedCards.map((card) => [card.key, offerReview.selected(state?.runId ?? "", card)]));
   const frozenRequest = state && state.issuer === issuer ? {
     issuer, runId: state.runId, keys: selectedCards.map((card) => card.key), ids, total: Number(count),
   } : null;
@@ -1112,6 +1138,7 @@ function confirmOfferEnrollment(button: HTMLButtonElement) {
     return;
   }
 
+  cardList.hidden = true;
   title.textContent =
     config.bulk && limitCapped && count
       ? `Add up to ${count} offers?`
@@ -1133,28 +1160,53 @@ function confirmOfferEnrollment(button: HTMLButtonElement) {
       : `Add ${count} offers`
     : "Add offers";
   if (offersFirstUiEnabled) {
+    if (submittingRunId || !frozenRequest || !selectedCards.length || !(Number(count) > 0)) return;
     const offerLabel = pluralize(Number(count), "offer");
-    body.textContent = config.bulk
-      ? `Activate up to ${offerLabel} across ${selectedCards.map(formatCardDisplayName).join(", ")}. Issuer activations cannot be undone.`
-      : `Activate your ${offerLabel} on ${selectedLabel}. Other offers and cards will stay untouched. Issuer activations cannot be undone.`;
-    title.textContent = config.bulk ? `Activate across ${pluralize(selectedCards.length, "card")}?` : `Activate ${offerLabel}?`;
-    continueButton.textContent = `Activate ${offerLabel}`;
+    const capped = Object.values(ids).reduce((sum, selection) => sum + selection.length, 0) > Number(count);
+    title.textContent = config.bulk
+      ? `Activate across ${pluralize(selectedCards.length, "card")}?`
+      : `Activate ${config.issuer} offers?`;
+    if (config.bulk) {
+      cardList.replaceChildren(...selectedCards.map((card) => {
+        const row = document.createElement("li");
+        const label = document.createElement("span");
+        renderOfferCardLabel(label, card);
+        const quantity = document.createElement("strong");
+        quantity.textContent = pluralize(frozenRequest.ids[card.key].length, "offer");
+        row.append(label, quantity);
+        return row;
+      }));
+      cardList.hidden = false;
+    }
+    const scope = config.bulk ? "" : `${selectedLabel}. `;
+    const notice = capped ? "Activation stops at your monthly limit." : "Only selected offers will be submitted.";
+    body.textContent = `${scope}${notice} Activations cannot be undone.`;
+    continueButton.textContent = `Activate ${capped ? "up to " : ""}${offerLabel}`;
   }
   offerConfirmationTrigger = button;
   modal.classList.add("visible");
-  continueButton.focus();
+  cardList.scrollTop = 0;
+  (cardList.hidden ? continueButton : cardList).focus();
 
   continueButton.onclick = () => {
     closeOfferConfirmation({ restoreFocus: false });
     if (offersFirstUiEnabled) {
-      if (!frozenRequest) return;
+      if (!frozenRequest || submittingRunId || householdSwitchInFlight) return;
+      const revision = walletRevision;
+      submittingRunId = frozenRequest.runId;
+      renderBackgroundOwnedIssuerState(latestOfferSnapshot);
       void startTrackedEnrollment(frozenRequest.issuer, frozenRequest.keys, frozenRequest.total, {
         runId: frozenRequest.runId, selectedOfferIdsByCard: frozenRequest.ids,
-      }).then((result) => {
+      }).then(async (result) => {
+        if (revision !== walletRevision) return;
         if (result === "failed") renderOfferActivityMessage(
           "Check again before adding offers", "The issuer session or selected card is no longer available.",
         );
-        if (result !== "writes_disabled") void refreshOfferOperationUi();
+        if (result !== "writes_disabled") await refreshOfferOperationUi();
+      }).finally(() => {
+        if (revision !== walletRevision) return;
+        submittingRunId = null;
+        renderBackgroundOwnedIssuerState(latestOfferSnapshot);
       });
       return;
     }
@@ -1168,7 +1220,7 @@ document.addEventListener("click", (event) => {
   const button = (event.target as HTMLElement).closest(
     "#chaseOffersRunBtn, #chaseOffersRunAllBtn, #amexOffersRunBtn, #citiOffersRunBtn, #citiOffersRunAllBtn",
   ) as HTMLButtonElement | null;
-  if (!button) return;
+  if (!button || button.disabled || button.hidden) return;
   if (button.dataset.confirmed === "true") {
     return;
   }
@@ -1246,7 +1298,7 @@ document.addEventListener("click", (event) => {
   void chrome.runtime.sendMessage({
     type: "REFRESH_OFFER_CHECK",
     runId: active.runId,
-  }).then((result: { ok?: boolean } | null) => {
+  }).catch(() => null).then((result: { ok?: boolean } | null) => {
     if (!result?.ok) {
       renderOfferActivityMessage(
         `Couldn’t refresh ${offerIssuerNames[issuer]}`,
@@ -1481,14 +1533,6 @@ function initAmexOffers() {
       selectedAccountKey = refreshedSelectedCard?.accountKey ?? null;
       if (cardSelect) cardSelect.value = selectedCardId;
       updateOfferCountLabel();
-      renderOfferCardChoices({
-        issuer: "amex",
-        cards: amexCards,
-        counts: amexOfferCounts,
-        select: cardSelect,
-        selectWrap: cardSelectWrap,
-        runButton: runBtn,
-      });
       showState("Ready");
       const operationCards: OfferOperationCard[] = amexCards.map((card, index) => ({
         key: `card-${index}`,
@@ -1719,6 +1763,7 @@ function initAmexOffers() {
       }
     }
     if (msg.type === "AMEX_OFFERS_SYNCED") {
+      if (offersFirstUiEnabled) return;
       const cardLabel = formatCardDisplayName(amexCards.find((c) => c.id === selectedCardId));
       const parts: string[] = [];
       if (msg.added > 0) {
@@ -1879,14 +1924,6 @@ function initChaseOffers() {
       }
       selectedCardId = chaseCards[0]?.id ?? "";
       updateChaseOfferCountLabel();
-      renderOfferCardChoices({
-        issuer: "chase",
-        cards: chaseCards,
-        counts: chaseOfferCounts,
-        select: cardSelect,
-        selectWrap: cardSelectWrap,
-        runButton: document.getElementById("chaseOffersRunBtn") as HTMLButtonElement | null,
-      });
       showState("Ready");
       const operationCards: OfferOperationCard[] = chaseCards.map((card, index) => ({
         key: `card-${index}`,
@@ -2026,6 +2063,7 @@ function initChaseOffers() {
       if (progressDetail) progressDetail.textContent = getChaseOfferProgressText(processed, total, msg.verifying === true);
     }
     if (msg.type === "CHASE_OFFERS_COMPLETE") {
+      if (offersFirstUiEnabled) return;
       const cardLabel = formatCardDisplayName(chaseCards.find((c) => c.id === selectedCardId));
       const parts: string[] = [];
       if (msg.added > 0) parts.push(`${pluralize(msg.added, "offer")} activated for ${cardLabel}`);
@@ -2185,14 +2223,6 @@ function initCitiOffers() {
       }
       selectedAccountId = citiCards[0]?.id ?? "";
       updateCitiOfferCountLabel();
-      renderOfferCardChoices({
-        issuer: "citi",
-        cards: citiCards,
-        counts: citiOfferCounts,
-        select: cardSelect,
-        selectWrap: cardSelectWrap,
-        runButton: document.getElementById("citiOffersRunBtn") as HTMLButtonElement | null,
-      });
       showState("Ready");
       const operationCards: OfferOperationCard[] = citiCards.map((card, index) => ({
         key: `card-${index}`,
@@ -2329,6 +2359,7 @@ function initCitiOffers() {
       if (progressDetail) progressDetail.textContent = total > 0 ? `${added} of ${total} activated` : `${added} activated`;
     }
     if (msg.type === "CITI_OFFERS_COMPLETE") {
+      if (offersFirstUiEnabled) return;
       const cardLabel = formatCardDisplayName(citiCards.find((c) => c.id === selectedAccountId));
       const parts: string[] = [];
       if (msg.added > 0) parts.push(`${pluralize(msg.added, "offer")} activated for ${cardLabel}`);
@@ -2683,184 +2714,187 @@ function initDiscoverBonus() {
   const resultEl = document.getElementById("discoverBonusResult");
   const errorMsgEl = document.getElementById("discoverBonusErrorMsg");
 
-  let discoverTabId: number | null = null;
-
   function showState(state: keyof typeof states) {
     for (const [key, el] of Object.entries(states)) {
       if (el) el.style.display = key === state ? "" : "none";
     }
   }
 
-  function tryActivate(tabId: number, retriesLeft = 10) {
-    chrome.tabs.sendMessage(tabId, { type: "DISCOVER_BONUS_ACTIVATE" }, (resp) => {
-      if (chrome.runtime.lastError || !resp) {
-        if (retriesLeft > 0) {
-          setTimeout(() => tryActivate(tabId, retriesLeft - 1), 3000);
+  const discoverCard = document.getElementById("discoverBonusCard");
+  async function handleDiscoverBonus() {
+    showState("Loading");
+    const fail = (message: string) => {
+      if (errorMsgEl) errorMsgEl.textContent = message;
+      showState("Error");
+    };
+    const tab = await chrome.tabs.create({ url: providerRegistry.discover.syncUrl, active: true }).catch(() => null);
+    const tabId = tab?.id;
+    if (tabId == null) return fail("Couldn’t open Discover. Try again.");
+    let navigating = false;
+    let finished = false;
+    function cleanup() {
+      finished = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(loaded);
+      chrome.tabs.onRemoved.removeListener(closed);
+    }
+    function closed(id: number) {
+      if (id !== tabId) return;
+      cleanup();
+      fail("The Discover tab closed. Check your bonus before trying again.");
+    }
+    function loaded(id: number, change: chrome.tabs.TabChangeInfo, current: chrome.tabs.Tab) {
+      if (id !== tabId || finished || change.status !== "complete" || !current.url) return;
+      const url = new URL(current.url);
+      if (url.origin !== "https://card.discover.com") return;
+      if (!navigating) {
+        navigating = true;
+        void chrome.tabs.update(id, { url: "https://card.discover.com/web/rewards/5percent/" }).catch(() => closed(id));
+        return;
+      }
+      chrome.tabs.onUpdated.removeListener(loaded);
+      // Never repeat a submission after a lost response.
+      chrome.tabs.sendMessage(id, { type: "DISCOVER_BONUS_ACTIVATE" }, (resp) => {
+        const disconnected = chrome.runtime.lastError;
+        if (finished) return;
+        cleanup();
+        if (disconnected || resp?.success !== true) {
+          fail(resp?.error ?? "Couldn’t confirm activation. Check the bonus on Discover.");
           return;
         }
-        if (errorMsgEl) errorMsgEl.textContent = "Could not reach Discover. Make sure you're signed in.";
-        showState("Error");
-        return;
-      }
-
-      if (resp.error) {
-        if (errorMsgEl) errorMsgEl.textContent = resp.error;
-        showState("Error");
-        return;
-      }
-
-      if (resultEl) {
-        resultEl.textContent = resp.alreadyActive
-          ? "Already activated!"
-          : "5% bonus activated!";
-      }
-      showState("Done");
-    });
-  }
-
-  const discoverCard = document.getElementById("discoverBonusCard");
-  function handleDiscoverBonus() {
-    showState("Loading");
-    chrome.tabs.create({ url: "https://www.discover.com/login/", active: true }, (newTab) => {
-      if (!newTab?.id) { showState("Error"); return; }
-      discoverTabId = newTab.id;
-
-      const listener = (updatedTabId: number, info: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => {
-        if (updatedTabId !== discoverTabId || info.status !== "complete") return;
-        const url = tab.url ?? "";
-
-        // Logged in — landed on dashboard or any card.discover.com page
-        if (url.includes("card.discover.com")) {
-          chrome.tabs.onUpdated.removeListener(listener);
-          // Navigate to the 5% bonus page
-          chrome.tabs.update(discoverTabId!, { url: "https://card.discover.com/web/rewards/5percent/" });
-
-          // Wait for the bonus page to load, then activate
-          const bonusListener = (id: number, bonusInfo: chrome.tabs.TabChangeInfo) => {
-            if (id !== discoverTabId || bonusInfo.status !== "complete") return;
-            chrome.tabs.onUpdated.removeListener(bonusListener);
-            setTimeout(() => tryActivate(discoverTabId!, 10), 3000);
-          };
-          chrome.tabs.onUpdated.addListener(bonusListener);
-        }
-      };
-      chrome.tabs.onUpdated.addListener(listener);
-
-      // Timeout after 2 min
-      setTimeout(() => {
-        chrome.tabs.onUpdated.removeListener(listener);
-      }, 120000);
-    });
+        if (resultEl) resultEl.textContent = resp.alreadyActive ? "Already activated" : "5% bonus activated";
+        showState("Done");
+      });
+    }
+    const timer = setTimeout(() => {
+      cleanup();
+      fail("Discover didn’t respond. Check your bonus in the Discover tab.");
+    }, 120_000);
+    chrome.tabs.onUpdated.addListener(loaded);
+    chrome.tabs.onRemoved.addListener(closed);
   }
   document.getElementById("discoverBonusBtn")?.addEventListener("click", (e) => { e.stopPropagation(); requestToolConsent(handleDiscoverBonus); });
   discoverCard?.addEventListener("click", () => { if (states.Initial?.style.display !== "none") requestToolConsent(handleDiscoverBonus); });
 
   document.getElementById("discoverBonusAgainBtn")?.addEventListener("click", () => showState("Initial"));
-  document.getElementById("discoverBonusRetryBtn")?.addEventListener("click", () => showState("Initial"));
+  document.getElementById("discoverBonusRetryBtn")?.addEventListener("click", () => requestToolConsent(handleDiscoverBonus));
 }
 
 initDiscoverBonus();
 
-// ── Chase Bonus Registration ──────────────────────────────
+// Chase's bonus endpoint registers cards for the signed-in account only.
+function initChaseBonus() {
+  const icon = document.getElementById("chaseBonusIcon");
+  if (icon instanceof HTMLImageElement) icon.src = chrome.runtime.getURL("src/icons/chase-36.png");
+  const panels = ["NeedSync", "Initial", "Running", "Done", "Error"] as const;
+  const lastNameInput = document.getElementById("chaseBonusLastName");
+  const zipInput = document.getElementById("chaseBonusZip");
+  const cardList = document.getElementById("chaseBonusCards");
+  const result = document.getElementById("chaseBonusResult");
+  const breakdown = document.getElementById("chaseBonusBreakdown");
+  const rows = document.getElementById("chaseBonusRows");
+  document.getElementById("manageChaseBonus")?.addEventListener("click", () => {
+    void openDashboard(__NEXTCARD_URL__ + "/dashboard/auto-bonus-activation");
+  });
+  const error = document.getElementById("chaseBonusErrorMsg");
+  const needSync = document.querySelector("#chaseBonusNeedSync .tool-status");
+  if (!(lastNameInput instanceof HTMLInputElement) || !(zipInput instanceof HTMLInputElement)
+      || !cardList || !result || !error || !needSync || !breakdown || !rows) return () => {};
 
-function initChaseBonusRegistration() {
-  const icon = document.getElementById("chaseBonusIcon") as HTMLImageElement | null;
-  if (icon) icon.src = chrome.runtime.getURL("src/icons/chase-36.png");
-
-  const states = {
-    NeedSync: document.getElementById("chaseBonusNeedSync"),
-    Initial: document.getElementById("chaseBonusInitial"),
-    Running: document.getElementById("chaseBonusRunning"),
-    Done: document.getElementById("chaseBonusDone"),
-    Error: document.getElementById("chaseBonusError"),
+  const show = (panel: typeof panels[number]) => {
+    for (const name of panels) {
+      const element = document.getElementById(`chaseBonus${name}`);
+      if (element) element.style.display = name === panel ? "" : "none";
+    }
   };
-  const lastNameInput = document.getElementById("chaseBonusLastName") as HTMLInputElement | null;
-  const zipInput = document.getElementById("chaseBonusZip") as HTMLInputElement | null;
-  const errorMsgEl = document.getElementById("chaseBonusErrorMsg");
-
-  function showState(state: keyof typeof states) {
-    for (const [key, el] of Object.entries(states)) {
-      if (el) el.style.display = key === state ? "" : "none";
-    }
-  }
-
-  // Check if Chase cards are synced
-  chrome.storage.local.get("provider_chase", (data) => {
-    const chaseData = data.provider_chase;
-    if (!chaseData?.data || !chaseData.lastSyncedAt) {
-      showState("NeedSync");
-    } else {
-      // Pre-fill saved values
-      chrome.storage.local.get(["nc_bonus_lastName", "nc_bonus_zip"], (saved) => {
-        if (lastNameInput && saved.nc_bonus_lastName) lastNameInput.value = saved.nc_bonus_lastName;
-        if (zipInput && saved.nc_bonus_zip) zipInput.value = saved.nc_bonus_zip;
-      });
-      showState("Initial");
-    }
+  let cards: string[] = [];
+  let wallet = "";
+  let running = false;
+  const reset = () => show(cards.length ? "Initial" : "NeedSync");
+  document.getElementById("chaseBonusAgainBtn")?.addEventListener("click", reset);
+  document.getElementById("chaseBonusRetryBtn")?.addEventListener("click", reset);
+  document.getElementById("chaseBonusRegisterBtn")?.addEventListener("click", () => {
+    const requestedWallet = wallet;
+    requestToolConsent(async () => {
+      if (running || wallet !== requestedWallet || !cards.length || householdSwitchInFlight) return;
+      const lastName = lastNameInput.value.trim();
+      const zip = zipInput.value.trim();
+      if (!lastName || !/^\d{5}$/.test(zip)) {
+        error.textContent = "Enter the last name on your card and a five-digit billing ZIP code.";
+        show("Error");
+        return;
+      }
+      running = true;
+      show("Running");
+      const reply: { ok?: boolean; results?: ChaseBonusResult[] } | null = await chrome.runtime.sendMessage({
+        type: "CHASE_BONUS_ENROLL", cards, lastName, zip,
+      }).catch(() => null);
+      if (wallet !== requestedWallet) return;
+      running = false;
+      const outcomes = reply?.results;
+      if (!reply?.ok || !outcomes?.length || outcomes.length !== cards.length
+          || !outcomes.some((row) => row.outcome)) {
+        error.textContent = "Couldn’t confirm your bonuses. Check nextcard before trying again.";
+        show("Error");
+        return;
+      }
+      // The endpoint registers each card before looking for matches. A
+      // successful registration can still have zero eligible bonuses.
+      const registered = outcomes.flatMap(({ outcome }) => outcome ? [outcome] : []);
+      const activated = registered.reduce((n, entry) =>
+        n + entry.enrollments.filter((enrollment) => enrollment.success).length, 0);
+      const needsReview = registered.some((entry) => entry.offersFound > entry.enrollments.length
+        || entry.enrollments.some((enrollment) => !enrollment.success));
+      const registration = document.createElement("strong");
+      registration.textContent = registered.length === cards.length
+        ? "Auto Bonus Activation enabled"
+        : registered.length + " of " + cards.length + " registrations confirmed";
+      const summary = document.createElement("p");
+      summary.textContent = (activated || needsReview
+        ? pluralize(activated, "bonus", "bonuses") + " activated."
+        : "No matching bonuses right now.") +
+        (needsReview || registered.length < cards.length ? " Check card results for details." : "");
+      result.replaceChildren(registration, summary);
+      breakdown.removeAttribute("open");
+      rows.replaceChildren(...outcomes.map((outcome) => {
+        const row = document.createElement("li");
+        row.textContent = describeChaseBonuses(outcome);
+        return row;
+      }));
+      show("Done");
+    });
   });
 
-  document.getElementById("chaseBonusRegisterBtn")?.addEventListener("click", () => requestToolConsent(() => {
-    const lastName = lastNameInput?.value.trim() ?? "";
-    const zip = zipInput?.value.trim() ?? "";
-
-    if (!lastName || !zip) {
-      if (errorMsgEl) errorMsgEl.textContent = "Please enter your last name and zip code.";
-      showState("Error");
-      return;
-    }
-
-    // Save for next time
-    chrome.storage.local.set({ nc_bonus_lastName: lastName, nc_bonus_zip: zip });
-
-    showState("Running");
-
-    // Get synced Chase cards
-    chrome.storage.local.get("provider_chase", (data) => {
-      const chaseData = data.provider_chase?.data;
-      if (!chaseData) {
-        if (errorMsgEl) errorMsgEl.textContent = "No Chase card data found. Sync your cards first.";
-        showState("Error");
-        return;
-      }
-
-      // Extract last 4 digits from synced cards
-      const cards: string[] = [];
-      if (chaseData._allCards) {
-        for (const card of chaseData._allCards) {
-          if (card.lastFourDigits) cards.push(card.lastFourDigits);
-        }
-      } else if (chaseData.lastFourDigits) {
-        cards.push(chaseData.lastFourDigits);
-      }
-
-      if (cards.length === 0) {
-        if (errorMsgEl) errorMsgEl.textContent = "No card numbers found in synced data. Try syncing Chase again.";
-        showState("Error");
-        return;
-      }
-
-      // Send to service worker
-      chrome.runtime.sendMessage({
-        type: "CHASE_BONUS_ENROLL",
-        cards,
-        lastName,
-        zip,
-      }, (resp) => {
-        if (chrome.runtime.lastError || !resp || resp.error) {
-          if (errorMsgEl) errorMsgEl.textContent = resp?.error ?? "Registration failed. Try again.";
-          showState("Error");
-          return;
-        }
-        showState("Done");
-      });
-    });
-  }));
-
-  document.getElementById("chaseBonusAgainBtn")?.addEventListener("click", () => showState("Initial"));
-  document.getElementById("chaseBonusRetryBtn")?.addEventListener("click", () => showState("Initial"));
+  return (state: ProviderStateMap["chase"] | null, primary: boolean) => {
+    const nextCards = primary && state?.status === "done" && state.lastSyncedAt
+      ? chaseBonusCardDigits(state.data) : [];
+    const nextWallet = JSON.stringify([renderedAccountKey, primary, nextCards]);
+    if (nextWallet === wallet) return;
+    wallet = nextWallet;
+    cards = nextCards;
+    running = false;
+    lastNameInput.value = "";
+    zipInput.value = "";
+    result.textContent = "";
+    rows.replaceChildren();
+    breakdown.removeAttribute("open");
+    needSync.textContent = primary
+      ? "Sync your Chase cards in Rewards first."
+      : "Switch to your primary profile to activate Chase bonuses.";
+    const count = document.getElementById("chaseBonusCount");
+    if (count) count.textContent = pluralize(cards.length, "synced Chase card");
+    document.getElementById("chaseBonusList")?.removeAttribute("open");
+    cardList.replaceChildren(...cards.map((digits) => {
+      const ending = document.createElement("li");
+      ending.textContent = "•••• " + digits;
+      return ending;
+    }));
+    reset();
+  };
 }
 
-initChaseBonusRegistration();
+const renderChaseBonus = initChaseBonus();
+let primaryWallet = false;
 
 let currentView: ViewName = "loading";
 let disclosureAccepted = false;
@@ -2872,15 +2906,8 @@ let tourSyncBaselineLastSyncedAt: string | null = null;
 let tourSyncObservedInProgress = false;
 let latestProviderStates: ProviderStateMap | null = null;
 let latestRewardsSummaries: ExtensionRewardsSummary[] = [];
-let rewardsSyncAllState: RewardsSyncAllState = {
-  status: "idle",
-  providerIds: [],
-  currentProviderId: null,
-  processedCount: 0,
-  failedCount: 0,
-  startedAt: null,
-  updatedAt: null,
-};
+let rewardsSyncAllState = idleTravelSync();
+let travelRevision = 0;
 let extensionProfile: ExtensionProfile | null = null;
 let offersSetupCompleted = false;
 let offersSetupCompletedStorageKey: string | null = null;
@@ -2913,16 +2940,13 @@ function applyOffersFirstMode(profile: ExtensionProfile | null) {
   document.body.classList.toggle("legacy-ui", !enabled);
   const offersTab = tabBar?.querySelector("[data-tab='offers']");
   const rewardsTab = tabBar?.querySelector("[data-tab='rewards']");
-  if (offersTab) offersTab.textContent = enabled ? "Offers" : "tools";
-  if (rewardsTab) rewardsTab.textContent = enabled ? "Rewards" : "sync";
   if (tabBar && offersTab && rewardsTab) {
     tabBar.append(
       enabled ? offersTab : rewardsTab,
       enabled ? rewardsTab : offersTab,
     );
   }
-  const offersMore = document.getElementById("offersMore") as HTMLDetailsElement | null;
-  if (offersMore) offersMore.open = !enabled;
+  document.getElementById("offersMore")?.removeAttribute("open");
 
   setDestination(
     destinationRestored ? activeDestination : enabled ? "offers" : "rewards",
@@ -2964,16 +2988,42 @@ function renderOfferActivationUsage() {
     || !upgrade
     || !track
     || !fill
-    || !offerActivationUsage
   ) return;
+  if (!offerActivationUsage) {
+    value.textContent = "…";
+    detail.textContent = "Loading your allowance…";
+    track.hidden = true;
+    document.getElementById("offerUsageComparison")?.setAttribute("hidden", "");
+    upgrade.hidden = true;
+    return;
+  }
 
   const { used, limit, remaining, accountLevel } = offerActivationUsage;
   const isPro = accountLevel === "pro" || limit == null;
   card.classList.toggle("unlimited", isPro);
-  value.textContent = `${isPro ? used : Math.min(used, limit)} / ${isPro ? "∞" : limit}`;
+  value.textContent = isPro ? used.toLocaleString() : `${Math.min(used, limit)} / ${limit}`;
+  const extra = used - FREE_MONTHLY_OFFER_ACTIVATION_LIMIT;
+  const compare = isPro && extra > 0;
+  track.hidden = isPro && !compare;
+  track.setAttribute("role", isPro ? "img" : "progressbar");
+  track.setAttribute("aria-label", compare
+    ? FREE_MONTHLY_OFFER_ACTIVATION_LIMIT + " max on Free, " + extra + " more activated with Pro"
+    : "Monthly offer activations");
   detail.textContent = isPro
     ? "Unlimited with Pro"
     : `${remaining ?? 0} remaining this month`;
+  const comparison = document.getElementById("offerUsageComparison");
+  if (comparison) {
+    comparison.hidden = !compare;
+    if (compare) {
+      const divider = document.createElement("span");
+      divider.className = "usage-divider";
+      divider.textContent = " · ";
+      const pro = document.createElement("span");
+      pro.textContent = extra.toLocaleString() + " more activated with Pro";
+      comparison.replaceChildren(FREE_MONTHLY_OFFER_ACTIVATION_LIMIT + " max on Free", divider, pro);
+    } else comparison.replaceChildren();
+  }
   upgrade.hidden = isPro;
   track.setAttribute(
     "aria-valuetext",
@@ -2985,7 +3035,8 @@ function renderOfferActivationUsage() {
     track.removeAttribute("aria-valuemin");
     track.removeAttribute("aria-valuemax");
     track.removeAttribute("aria-valuenow");
-    fill.style.width = "100%";
+    track.removeAttribute("aria-valuetext");
+    fill.style.width = compare ? (FREE_MONTHLY_OFFER_ACTIVATION_LIMIT / used * 100) + "%" : "100%";
   } else {
     track.setAttribute("aria-valuemin", "0");
     track.setAttribute("aria-valuemax", String(limit));
@@ -2997,6 +3048,60 @@ function renderOfferActivationUsage() {
 document.getElementById("offerUsageUpgrade")?.addEventListener("click", () => {
   handleLockedProviderSelected("chase");
 });
+
+let countsRequest = 0;
+let countsScope: string | undefined;
+let countsRequestedAt = 0;
+
+function displayOfferCounts(counts: OfferCounts) {
+  const issuers: OffersSetupIssuer[] = ["chase", "amex", "citi", "capitalone", "bofa"];
+  for (const issuer of issuers) {
+    const count = counts[issuer];
+    const info = document.getElementById(issuer + "OffersCard")?.querySelector(".provider-info");
+    if (!info) continue;
+    let line = info.querySelector(".issuer-count");
+    if (!count) {
+      line?.remove();
+      continue;
+    }
+    if (!line) {
+      line = document.createElement("div");
+      line.className = "issuer-count";
+      info.append(line);
+    }
+    line.textContent = count.offers.toLocaleString() + (count.offers === 1 ? " active offer" : " active offers");
+    if (count.cards) {
+      const cards = document.createElement("span");
+      cards.textContent = "on " + pluralize(count.cards, "card");
+      line.append(" ", cards);
+    }
+  }
+}
+
+function clearOfferCounts() {
+  countsRequest++;
+  countsScope = undefined;
+  countsRequestedAt = 0;
+  displayOfferCounts({});
+}
+
+function refreshActiveOfferCounts(refresh = false) {
+  if (!offersFirstUiEnabled || !currentAuth) return;
+  const expectedScope = getDisplayedHouseholdScope();
+  const key = JSON.stringify(expectedScope);
+  if (key !== countsScope) clearOfferCounts();
+  if (expectedScope === undefined) return;
+  if (!refresh && countsRequestedAt && Date.now() - countsRequestedAt < OFFER_ACTIVATION_USAGE_REFRESH_MS) return;
+  countsScope = key;
+  countsRequestedAt = Date.now();
+  const request = ++countsRequest;
+  void chrome.runtime.sendMessage({ type: "GET_ACTIVE_OFFER_COUNTS", expectedScope, refresh })
+    .catch(() => null).then((response: unknown) => {
+      if (request !== countsRequest || key !== JSON.stringify(getDisplayedHouseholdScope())) return;
+      const result = offerCountsSchema.safeParse(response);
+      displayOfferCounts(result.success ? result.data : {});
+    });
+}
 
 function updateIssuerCardStatus(snapshot: OfferOperationSnapshot) {
   const cardIds: Record<OfferIssuer, string> = {
@@ -3013,9 +3118,10 @@ function updateIssuerCardStatus(snapshot: OfferOperationSnapshot) {
       ? snapshot.active
       : snapshot.history[issuer];
     if (!state) {
+      description.toggleAttribute("hidden", issuer !== "capitalone");
       description.textContent = issuer === "capitalone"
         ? "Find and save shopping offers"
-        : "Not checked · Check for offers";
+        : "Check for new offers";
       continue;
     }
     const checkedDate = formatOfferCheckDate(state.checkedAt);
@@ -3026,6 +3132,12 @@ function updateIssuerCardStatus(snapshot: OfferOperationSnapshot) {
     // The card's own Running panel shows activation progress, so the subtitle would only repeat it.
     const progressShownInCard = state.phase === "adding" && issuerHasInlineActivationProgress(issuer);
     description.toggleAttribute("hidden", progressShownInCard);
+    if (issuer === "capitalone" && state.phase === "completed") {
+      description.textContent = state.total
+        ? `${pluralize(state.total, "shopping offer")} synced`
+        : "No shopping offers found";
+      continue;
+    }
     description.textContent = state.phase === "failed" || state.phase === "interrupted"
       ? "Needs attention"
       : `${getOfferOperationStatusText(state)}${suffix}`;
@@ -3036,22 +3148,34 @@ function issuerHasInlineActivationProgress(issuer: OfferIssuer) {
   return issuer === "chase" || issuer === "amex" || issuer === "citi";
 }
 
+// The issuer can finish before the wallet save. Only this worker snapshot
+// has both outcomes, so legacy completion events never switch this view.
 function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
   if (!offersFirstUiEnabled) return;
   for (const issuer of ["chase", "amex", "citi"] as const) {
     const state = snapshot.active?.issuer === issuer
       ? snapshot.active
       : snapshot.history[issuer];
-    if (!state) continue;
-    const completionContinuing = isOfferCompletionContinuing(state);
+    const container = document.getElementById(`${issuer}OffersCard`);
+    const showingOutcome = !snapshot.active && state?.runId === focusedOutcomeId;
+    const isReviewing = snapshot.active?.issuer === issuer || showingOutcome;
+    container?.classList.toggle("is-review", isReviewing);
+    if (!state) container?.classList.remove("has-save-notice");
+    if (!state) {
+      if (container?.dataset.panel) {
+        delete container.dataset.panel;
+        for (const child of container.querySelectorAll<HTMLElement>(":scope > .tool-expand")) child.style.display = "none";
+        const initial = document.getElementById(`${issuer}OffersInitial`);
+        if (initial) initial.style.display = "";
+        document.getElementById(`${issuer}OffersReview`)?.replaceChildren();
+        document.getElementById(`${issuer}OfferCardChoices`)?.remove();
+      }
+      continue;
+    }
     const panelNames = ["Initial", "Loading", "Ready", "Running", "Done", "Error"] as const;
-    const refreshingAfterCompletion =
-      state.phase === "checking"
-      && state.added > 0
-      && (state.saveStatus === "saved" || state.saveStatus === "queued_for_retry");
     const reviewFinished = state.phase === "ready_to_add" && snapshot.active?.runId !== state.runId;
     const targetPanel = reviewFinished ? "Done" :
-      state.phase === "ready_to_add" || refreshingAfterCompletion
+      state.phase === "ready_to_add"
         ? "Ready"
         : state.phase === "adding"
           ? "Running"
@@ -3060,59 +3184,43 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
             : state.phase === "failed" || state.phase === "interrupted"
               ? "Error"
               : "Loading";
+    const exit = container?.querySelector<HTMLButtonElement>("[data-finish-offers]");
+    if (exit) {
+      const text = showingOutcome ? "All issuers" : "Cancel";
+      if (exit.textContent !== text) exit.textContent = text;
+      exit.disabled = submittingRunId === state.runId && !showingOutcome;
+    }
+    if (container && container.dataset.panel !== targetPanel) {
+      container.dataset.panel = targetPanel;
+      if (activeDestination === "offers" && currentView === "home" && isReviewing) {
+        document.documentElement.scrollTop = 0;
+        if (document.activeElement instanceof HTMLElement && document.activeElement.closest("#toolsTabPanel")) {
+          const focus = targetPanel === "Ready" || targetPanel === "Done" ? "[data-finish-offers]"
+            : targetPanel === "Loading" ? "[id$=OffersLoadingCancel]" : "[id$=OffersStopBtn]";
+          queueMicrotask(() => container.querySelector<HTMLElement>(focus)?.focus({ preventScroll: true }));
+        }
+      }
+    }
     for (const panelName of panelNames) {
       const panel = document.getElementById(`${issuer}Offers${panelName}`);
       if (panel) panel.style.display = panelName === targetPanel ? "" : "none";
     }
 
     const select = document.getElementById(`${issuer}OffersCardSelect`) as HTMLSelectElement | null;
-    const selectWrap = document.getElementById(`${issuer}OffersCardSelectWrap`);
-    if (select && state.cards.length > 0) {
-      const previousValue = select.value;
-      select.innerHTML = state.cards.map((card) => {
-        const count = card.availableCount;
-        const suffix =
-          count == null
-            ? " (count unavailable)"
-            : count > 0
-              ? ` (${formatAvailableToActivate(count)})`
-              : " (no new offers)";
-        return `<option value="${escapeHtml(card.key)}">${escapeHtml(`${formatCardDisplayName(card)}${suffix}`)}</option>`;
-      }).join("");
-      select.value = state.cards.some((card) => card.key === previousValue)
-        ? previousValue
-        : state.cards[0].key;
-      // After a card is finished, move once to the next card that still has offers.
-      if (
-        state.phase === "ready_to_add"
-        && state.added > 0
-        && !advancedAfterEnrollmentRunIds.has(state.runId)
-      ) {
-        advancedAfterEnrollmentRunIds.add(state.runId);
-        const current = state.cards.find((card) => card.key === select.value);
-        const next = state.cards.find((card) => (card.availableCount ?? 0) > 0);
-        if (current?.availableCount === 0 && next) select.value = next.key;
-      }
-      const runButton = document.getElementById(`${issuer}OffersRunBtn`) as HTMLButtonElement | null;
-      renderOfferCardChoices({
-        issuer,
-        cards: state.cards.map((card) => ({
-          id: card.key,
-          name: card.name,
-          lastDigits: card.lastDigits,
-        })),
-        counts: Object.fromEntries(
-          state.cards.flatMap((card) => card.availableCount == null ? [] : [[card.key, card.availableCount]]),
-        ),
-        select,
-        selectWrap,
-        runButton,
-        refreshing: refreshingAfterCompletion,
-      });
+    if (select && targetPanel === "Ready") {
+      const nav = container?.querySelector(".review-nav");
+      const refresh = document.getElementById(`${issuer}OffersRefreshBtn`);
+      if (nav && refresh && !nav.contains(refresh)) nav.prepend(refresh);
+      renderOfferPicker(issuer, select, state.cards, state.runId, offerReview);
+    }
+    const loading = document.getElementById(`${issuer}OffersLoadingText`);
+    if (loading && targetPanel === "Loading") {
+      const message = getOfferOperationStatusText(state) + (state.phase === "checking" ? " Keep this tab open." : "");
+      if (loading.textContent !== message) loading.textContent = message;
     }
 
     const updateSelection = () => {
-      const selected = state.cards.find((card) => card.key === select?.value) ?? state.cards[0];
+      const selected = state.cards.find((card) => card.key === select?.value);
       const countElement = document.getElementById(`${issuer}OffersOfferCount`);
       const runButton = document.getElementById(`${issuer}OffersRunBtn`) as HTMLButtonElement | null;
       const runAllButton = document.getElementById(
@@ -3122,13 +3230,17 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
       const refreshButton = document.getElementById(
         `${issuer}OffersRefreshBtn`,
       ) as HTMLButtonElement | null;
-      const fresh = isOfferResultFresh(state) && latestOfferSnapshot.active?.runId === state.runId;
+      const submitting = submittingRunId === state.runId;
+      const fresh = !submitting && isOfferResultFresh(state) && latestOfferSnapshot.active?.runId === state.runId;
+      if (readyPanel) {
+        readyPanel.inert = submitting;
+        readyPanel.setAttribute("aria-busy", String(submitting));
+      }
       const reviewHost = document.getElementById(`${issuer}OffersReview`);
-      // While counts refresh there are no offers to choose yet, and nothing for the user to retry.
-      if (reviewHost && refreshingAfterCompletion) reviewHost.replaceChildren();
-      else if (reviewHost && selected) offerReview.render(reviewHost, state.runId, selected, updateSelection);
+      const availableCount = selected ? reviewableOfferCount(selected) : null;
+      if (reviewHost && selected && availableCount) offerReview.render(reviewHost, state.runId, selected, updateSelection);
+      else if (reviewHost?.childElementCount) reviewHost.replaceChildren();
       const chosenCount = selected ? offerReview.selected(state.runId, selected).length : 0;
-      const availableCount = selected?.availableCount ?? null;
       const allowanceKnown = offerActivationUsage !== null;
       const isFree = offerActivationUsage?.accountLevel === "free";
       const remaining = isFree ? offerActivationUsage?.remaining ?? 0 : null;
@@ -3138,12 +3250,12 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
           : remaining == null
             ? chosenCount
             : Math.min(chosenCount, remaining);
-      const bulkCards = state.cards.filter((card) => (card.availableCount ?? 0) > 0);
+      const bulkCards = state.cards.filter((card) => offerReview.selected(state.runId, card).length > 0);
       const bulkCountsComplete = state.cards.every(
-        (card) => card.availableCount != null && card.offers != null,
+        (card) => card.countStatus === "complete" && card.availableCount === card.offers?.length,
       );
       const bulkAvailableCount = bulkCountsComplete
-        ? bulkCards.reduce((sum, card) => sum + (card.availableCount ?? 0), 0)
+        ? bulkCards.reduce((sum, card) => sum + offerReview.selected(state.runId, card).length, 0)
         : null;
       const bulkEnrollmentCount =
         bulkAvailableCount == null
@@ -3151,14 +3263,10 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
           : remaining == null
             ? bulkAvailableCount
             : Math.min(bulkAvailableCount, remaining);
-      const showBulkAction = runAllButton !== null && bulkCards.length > 1;
+      const showBulkAction = !selected && runAllButton !== null && bulkCards.length > 1;
       if (refreshButton) {
-        refreshButton.textContent = refreshingAfterCompletion
-          ? "Refreshing…"
-          : fresh
-            ? "Refresh"
-            : "Check again";
-        refreshButton.disabled = refreshingAfterCompletion;
+        refreshButton.textContent = fresh || submitting ? "Refresh" : "Check again";
+        refreshButton.disabled = submitting;
       }
       if (issuer === "amex") {
         const sharedOption = document.getElementById("amexOffersSharedOption");
@@ -3167,7 +3275,7 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
         ) as HTMLInputElement | null;
         const sharedScope = document.getElementById("amexOffersSharedScope");
         const sharedCount = selected?.sharedOfferCount ?? 0;
-        const canTryMultipleCards = selected?.offers == null && state.cards.length > 1 && sharedCount > 0;
+        const canTryMultipleCards = selected != null && selected.offers == null && state.cards.length > 1 && sharedCount > 0;
         if (sharedOption) sharedOption.style.display = canTryMultipleCards ? "" : "none";
         if (sharedScope) {
           sharedScope.style.display = canTryMultipleCards ? "" : "none";
@@ -3178,14 +3286,12 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
         if (!canTryMultipleCards && sharedCheckbox) sharedCheckbox.checked = false;
       }
       if (countElement) {
-        countElement.textContent =
-          refreshingAfterCompletion
-            ? `Refreshing availability across your ${offerIssuerNames[issuer]} cards…`
-            : availableCount == null
-            ? "Offers unavailable for this card. Check again."
-            : availableCount > 0
-              ? `${formatAvailableToActivate(availableCount)} on this card`
-              : "No new offers to activate for this card";
+        const partial = selected?.availableCount != null && availableCount != null && availableCount < selected.availableCount;
+        countElement.hidden = !selected || (availableCount !== null && availableCount > 0 && !partial);
+        countElement.textContent = !selected ? "" : availableCount === 0
+          ? "No new offers on this card."
+          : partial ? `${availableCount} of ${selected.availableCount} offers loaded. Refresh to try again.`
+          : "Offers are unavailable for this card. Try refreshing.";
       }
       let quotaNotice = document.getElementById(`${issuer}OffersQuotaNotice`);
       const shouldShowQuota =
@@ -3204,24 +3310,25 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
           runButton?.insertAdjacentElement("beforebegin", quotaNotice);
         }
         const quotaMessage = remaining === 0
-          ? "You’ve used all 100 Free activations for this month."
-          : showBulkAction
-            ? `Your Free plan has ${remaining} activation${remaining === 1 ? "" : "s"} left this month. Add all will stop at ${remaining}.`
-            : `Your Free plan has ${remaining} activation${remaining === 1 ? "" : "s"} left this month.`;
-        quotaNotice.innerHTML = `
-          <span>${quotaMessage}</span>
-          <button type="button">Upgrade to Pro for unlimited activations</button>
-        `;
-        quotaNotice.querySelector("button")?.addEventListener(
-          "click",
-          handleLockedProviderSelected.bind(null, "chase"),
-        );
+          ? "Monthly limit reached."
+          : `${pluralize(remaining, "activation")} left this month.`;
+        if (!quotaNotice.childElementCount) {
+          const label = document.createElement("span");
+          const upgrade = document.createElement("button");
+          upgrade.type = "button";
+          upgrade.textContent = "Go unlimited";
+          upgrade.onclick = () => handleLockedProviderSelected("chase");
+          quotaNotice.append(label, upgrade);
+        }
+        const label = quotaNotice.querySelector("span");
+        if (label && label.textContent !== quotaMessage) label.textContent = quotaMessage;
       } else {
         quotaNotice?.remove();
       }
       if (runButton) {
         runButton.textContent =
-          !allowanceKnown
+          submitting ? "Starting activation…"
+          : !allowanceKnown
             ? "Loading activation allowance…"
             : enrollmentCount != null && enrollmentCount > 0
             ? `Activate ${enrollmentCount} ${enrollmentCount === 1 ? "offer" : "offers"}`
@@ -3233,6 +3340,7 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
         } else {
           delete runButton.dataset.enrollmentCount;
         }
+        runButton.hidden = !availableCount;
         runButton.disabled =
           !allowanceKnown
           || !fresh
@@ -3242,14 +3350,14 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
           || enrollmentCount === 0;
       }
       if (runAllButton) {
-        runAllButton.hidden = !showBulkAction || bulkAvailableCount == null;
+        runAllButton.hidden = !showBulkAction || bulkAvailableCount == null || remaining === 0 || submitting;
         runAllButton.textContent =
           !allowanceKnown
             ? "Loading activation allowance…"
             : bulkEnrollmentCount != null && bulkEnrollmentCount > 0
             ? bulkAvailableCount != null && bulkEnrollmentCount < bulkAvailableCount
-              ? `Activate up to ${bulkEnrollmentCount} across all cards`
-              : `Activate all ${bulkEnrollmentCount} across ${bulkCards.length} cards`
+              ? `Activate up to ${bulkEnrollmentCount} across ${bulkCards.length} cards`
+              : `Activate ${bulkEnrollmentCount} across ${bulkCards.length} cards`
             : bulkAvailableCount != null && bulkAvailableCount > 0 && remaining === 0
               ? "Monthly limit reached"
               : "Add all offers";
@@ -3265,15 +3373,18 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
           && bulkEnrollmentCount < bulkAvailableCount,
         );
         runAllButton.disabled =
-          !allowanceKnown
+          !showBulkAction
+          || !allowanceKnown
           || !fresh
           || bulkAvailableCount == null
           || bulkAvailableCount === 0
           || bulkEnrollmentCount === 0;
       }
     };
-    if (select) select.onchange = updateSelection;
-    updateSelection();
+    if (targetPanel === "Ready") {
+      if (select) select.onchange = updateSelection;
+      updateSelection();
+    }
 
     const errorElement = document.getElementById(`${issuer}OffersErrorMsg`);
     if (errorElement && state.error) {
@@ -3288,45 +3399,43 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
         : issuer === "chase" || issuer === "amex"
         ? getOfferOperationStatusText(state)
         : state.total == null ? `${state.added} added` : `${state.added} of ${state.total} added`;
-      if (issuer === "chase" || issuer === "amex") {
-        const bar = document.getElementById(`${issuer}OffersProgressBar`);
-        if (bar) bar.style.width = `${state.total ? Math.min(100, ((state.processed ?? 0) / state.total) * 100) : 0}%`;
-      }
-    }
-    const recentResult = document.getElementById(`${issuer}OffersRecentResult`);
-    if (recentResult) {
-      recentResult.hidden = !(
-        (state.phase === "ready_to_add" || refreshingAfterCompletion)
-        && state.added > 0
-      );
-      if (!recentResult.hidden) {
-        const saveOutcome = getOfferSaveStatusText(state);
-        const nextStep = refreshingAfterCompletion ? "" : getOfferPostEnrollmentNextStep(state);
-        recentResult.textContent = `${state.added} ${state.added === 1 ? "offer" : "offers"} activated${state.failed > 0 ? ` · ${state.failed} failed` : ""}${saveOutcome ? ` · ${saveOutcome}` : ""}.${nextStep ? ` ${nextStep}` : ""}`;
-        // Only saved offers are on the dashboard yet. Opening them keeps this review open.
-        if (state.saveStatus === "saved") {
-          const seeAdded = document.createElement("button");
-          seeAdded.type = "button";
-          seeAdded.className = "tool-link-btn offer-recent-result-link";
-          seeAdded.textContent = `See the ${state.added === 1 ? "offer" : `${state.added}`} you added →`;
-          seeAdded.onclick = () => void chrome.tabs.create({ url: RECENTLY_ADDED_OFFERS_URL });
-          recentResult.append(" ", seeAdded);
+      const bar = document.getElementById(`${issuer}OffersProgressBar`);
+      const processed = issuer === "citi" ? state.added + state.failed : state.processed ?? 0;
+      if (bar) {
+        if (state.total) {
+          bar.parentElement?.setAttribute("aria-valuemax", String(state.total));
+          bar.parentElement?.setAttribute("aria-valuenow", String(Math.min(state.total, processed)));
+        } else {
+          bar.parentElement?.removeAttribute("aria-valuemax");
+          bar.parentElement?.removeAttribute("aria-valuenow");
         }
+        bar.style.width = `${state.total ? Math.min(100, (processed / state.total) * 100) : 0}%`;
+        bar.parentElement?.setAttribute("aria-label", progress.textContent);
       }
+      const stop = document.getElementById(`${issuer}OffersStopBtn`);
+      if (stop instanceof HTMLButtonElement) stop.disabled = state.cancelled;
     }
-    const summary = document.getElementById(`${issuer}OffersSummary`);
+    const summary = document.getElementById(issuer + "OffersSummary");
     if (summary && (reviewFinished || state.phase === "completed" || state.phase === "cancelled")) {
-      const outcome = reviewFinished ? (state.added > 0 ? `${state.added} activated${state.failed > 0 ? ` · ${state.failed} failed` : ""}` : "Offers checked. No offers activated.") : state.phase === "cancelled"
-        ? `Stopped · ${state.added} added, ${state.remaining ?? 0} not attempted`
-        : state.failed > 0
-          ? `${state.added} added · ${state.failed} couldn’t be added`
-          : `${state.added} offers added`;
-      const saveStatusText =
-        completionContinuing && state.saveStatus === "saved"
-          ? "refreshing your cards…"
-          : getOfferSaveStatusText(state);
-      const saveOutcome = saveStatusText ? ` · ${saveStatusText}` : "";
-      summary.textContent = `${outcome}${(state.unverified ?? 0) > 0 ? ` · ${state.unverified} unverified, check offers before retrying` : ""}${state.saveStatus === "failed" ? " · Check your nextcard sign-in and household profile, then check offers to sync them again. Do not repeat issuer activation." : ""}${state.error ? ` · ${state.error}` : ""}${saveOutcome}`;
+      const activated = `${pluralize(state.added, "offer")} activated${state.failed ? ` · ${state.failed} failed` : ""}`;
+      const outcome = reviewFinished && !state.added
+        ? "Offers checked. No offers activated."
+        : state.phase === "cancelled"
+          ? !state.added && state.total == null
+            ? "Check cancelled."
+            : `Stopped · ${activated}${state.remaining != null ? ` · ${state.remaining} not attempted` : ""}`
+          : activated;
+      const saveStatusText = state.added > 0 || state.saveStatus === "failed" || state.saveStatus === "queued_for_retry"
+        ? getOfferSaveStatusText(state) : "";
+      const lines = [outcome];
+      if ((state.unverified ?? 0) > 0) lines.push(state.unverified + " unverified. Check again before retrying.");
+      if (saveStatusText) lines.push(saveStatusText);
+      if (state.saveStatus === "failed") lines.push("Check your nextcard sign-in and profile. Don’t repeat the activation.");
+      if (state.error) lines.push(state.error);
+      const waitingForSave = state.saveStatus === "saving" && state.added > 0
+        && !state.failed && !state.unverified && !state.error && state.phase === "completed";
+      const result = waitingForSave ? "Saving to nextcard…" : lines.join(" · ");
+      if (summary.textContent !== result) summary.textContent = result;
     }
     let retrySave = document.getElementById(`${issuer}OffersRetrySave`);
     if (state.saveStatus === "queued_for_retry") {
@@ -3351,26 +3460,52 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
       }
       const outcomeElement =
         targetPanel === "Error" ? errorElement
-        : targetPanel === "Ready" ? recentResult
+        : targetPanel === "Ready" ? container?.querySelector(".offer-enrollment-actions")
         : summary;
       outcomeElement?.insertAdjacentElement("afterend", retrySave);
     } else retrySave?.remove();
-    const donePanel = document.getElementById(`${issuer}OffersDone`);
-    const doneActions = donePanel?.querySelector<HTMLElement>(".offer-done-actions");
-    if (doneActions) doneActions.hidden = false;
-    if (donePanel) {
-      if (completionContinuing) {
-        donePanel.setAttribute("aria-busy", "true");
-      } else {
-        donePanel.removeAttribute("aria-busy");
-      }
+    const donePanel = container?.querySelector<HTMLElement>('[id$="OffersDone"]');
+    const view = donePanel?.querySelector<HTMLButtonElement>("[data-view-offers]");
+    const again = donePanel?.querySelector<HTMLButtonElement>('[id$="OffersRunAgainBtn"]');
+    if (view) {
+      view.hidden = !state.added || state.saveStatus !== "saved";
+      view.classList.toggle("sync-btn", showingOutcome);
     }
+    const saving = state.saveStatus === "saving" && state.added > 0;
+    const showNotice = Boolean(saving || state.failed || state.unverified || state.error ||
+      state.saveStatus === "queued_for_retry" || state.saveStatus === "failed");
+    container?.classList.toggle("has-save-notice", showNotice);
+    if (again) {
+      again.disabled = saving || isBofaOffersBusy() || Boolean(snapshot.active && snapshot.active.issuer !== issuer);
+      const action = showingOutcome ? "Check for new offers" : "Check again";
+      if (again.textContent !== action) again.textContent = action;
+      again.setAttribute("aria-label", showingOutcome
+        ? "Check for new offers from " + offerIssuerNames[issuer]
+        : "Check " + offerIssuerNames[issuer] + " offers again");
+    }
+    summary?.classList.toggle("is-saving", saving);
+    if (summary) summary.setAttribute("role", "status");
   }
 }
 
 function resetOfferAccountUi() {
+  travelView.reset();
+  clearOfferCounts();
+  setDisplayedHouseholdScope(null, null);
+  rewardsSyncAllState = idleTravelSync();
+  lastOfferPoll = ++offerPollSequence;
+  walletRevision++;
+  submittingRunId = null;
+  focusedOutcomeId = null;
+  usageRefreshedOfferRunIds.clear();
+  primaryWallet = false;
+  renderChaseBonus(null, false);
   latestOfferSnapshot = { active: null, history: {} };
+  renderOfferTabStatus();
   activeOfferRunIds.clear();
+  offerReview.clear();
+  document.getElementById("offersSetupMilestone")?.setAttribute("hidden", "");
+  closeOfferConfirmation({ restoreFocus: false });
   offerActivationUsage = null;
   offerActivationUsageFetchedAt = 0;
   offerActivationUsageRequest = null;
@@ -3389,11 +3524,15 @@ function resetOfferAccountUi() {
     if (select) select.innerHTML = "";
     document.getElementById(`${issuer}OfferCardChoices`)?.remove();
     const card = document.getElementById(`${issuer}OffersCard`);
+    card?.classList.remove("is-review", "has-save-notice");
+    if (card) delete card.dataset.panel;
+    document.getElementById(`${issuer}OffersReview`)?.replaceChildren();
+    document.getElementById(`${issuer}OffersRetrySave`)?.remove();
     const description = card?.querySelector(".provider-desc");
     if (description) {
       description.textContent = issuer === "capitalone"
         ? "Find and save shopping offers"
-        : "Not checked · Check for offers";
+        : "Check for new offers";
     }
   }
 }
@@ -3409,9 +3548,11 @@ function refreshOfferActivationUsage(force = false) {
   // Mark the attempt immediately so the fast operation-status poll cannot
   // create duplicate quota requests while this request is still in flight.
   offerActivationUsageFetchedAt = Date.now();
+  const revision = walletRevision;
   offerActivationUsageRequest = chrome.runtime.sendMessage({
     type: "GET_OFFER_ACTIVATION_USAGE",
   }).catch(() => null).then((rawUsage) => {
+    if (walletRevision !== revision) return;
     if (
       rawUsage
       && typeof rawUsage === "object"
@@ -3429,112 +3570,60 @@ function refreshOfferActivationUsage(force = false) {
       renderBackgroundOwnedIssuerState(latestOfferSnapshot);
     }
   }).finally(() => {
-    offerActivationUsageRequest = null;
+    if (walletRevision === revision) offerActivationUsageRequest = null;
   });
   return offerActivationUsageRequest;
 }
 
 function renderOffersSetupHierarchy(snapshot: OfferOperationSnapshot) {
-  const setup = getOffersSetupState(
-    snapshot,
-    firstSyncCompleted,
-    guidedOfferIssuer,
-    bofaOffersSetup,
-  );
+  const setup = getOffersSetupState(snapshot, guidedOfferIssuer, bofaOffersSetup);
   if (setup.issuer) guidedOfferIssuer = setup.issuer;
-
+  if (offersFirstUiEnabled && currentAuth && !offersSetupCompleted && setup.stage === "complete") {
+    completeOffersSetup(true);
+  }
+  const guided = offersFirstUiEnabled && !offersSetupCompleted && setup.stage !== "result";
   const recommendation = document.getElementById("offersRecommendation");
-  const panel = document.getElementById("toolsTabPanel");
-  const guidedSetupActive =
-    offersFirstUiEnabled
-    && !offersSetupCompleted
-    && setup.stage !== "complete";
-  const operationIsRunning = Boolean(setup.operation &&
-    ["opening", "waiting_for_login", "checking", "adding"].includes(setup.operation.phase));
-  if (recommendation) {
-    const showRecommendation =
-      guidedSetupActive
-      && (
-        setup.stage === "choose_issuer"
-        || setup.stage === "sync_rewards"
-      );
-    recommendation.hidden = !showRecommendation;
-  }
-  panel?.classList.toggle("offers-guided-setup", guidedSetupActive);
-  if (guidedSetupActive) {
-    panel?.setAttribute("data-guided-stage", setup.stage);
-  } else {
-    panel?.removeAttribute("data-guided-stage");
-  }
-
-  const issuerActions = document.getElementById("offersIssuerActions");
-  if (issuerActions) issuerActions.hidden = setup.stage !== "choose_issuer";
-  const milestone = document.getElementById("offersSetupMilestone");
-  if (milestone) milestone.hidden = setup.stage !== "sync_rewards";
-  const setupActions = document.getElementById("offersSetupActions");
-  if (setupActions) setupActions.hidden = setup.stage !== "choose_issuer";
-  const rewardsActions = document.getElementById("offersSetupRewardsActions");
-  if (rewardsActions) rewardsActions.hidden = setup.stage !== "sync_rewards";
-  for (const issuer of ["chase", "amex", "citi", "bofa"] as const) {
-    const showGuidedIssuer = setup.issuer === issuer &&
+  if (recommendation) recommendation.hidden = !guided || setup.stage !== "choose_issuer";
+  toolsTabPanel?.classList.toggle("offers-guided-setup", guided);
+  if (guided) toolsTabPanel?.setAttribute("data-guided-stage", setup.stage);
+  else toolsTabPanel?.removeAttribute("data-guided-stage");
+  for (const issuer of ["chase", "amex", "citi", "bofa"]) {
+    const show = guided && setup.issuer === issuer &&
       (setup.stage === "check_offers" || setup.stage === "review_offers");
-    document
-      .getElementById(`${issuer}OffersCard`)
-      ?.classList.toggle(
-        "guided-active-issuer",
-        guidedSetupActive && showGuidedIssuer && guidedOfferIssuer === issuer,
-      );
-  }
-
-  const title = document.getElementById("offersRecommendationTitle");
-  const text = document.getElementById("offersRecommendationText");
-  const eyebrow = document.getElementById("offersRecommendationEyebrow");
-  const issuerName = setup.issuer === "bofa" ? "Bank of America" : setup.issuer === "amex"
-    ? "Amex"
-    : setup.issuer === "citi"
-      ? "Citi"
-      : "Chase";
-  if (!title || !text) return;
-  if (setup.stage === "check_offers") {
-    const needsRetry =
-      setup.operation?.phase === "failed"
-      || setup.operation?.phase === "interrupted"
-      || setup.operation?.phase === "cancelled";
-    if (eyebrow) eyebrow.textContent = "Step 2 of 3";
-    title.textContent = needsRetry
-      ? `Try ${issuerName} again`
-      : setup.operation && operationIsRunning
-        ? setup.operation.statusText
-        : setup.issuer === "bofa" ? "Check your Bank of America offers" : `Check your ${issuerName} card`;
-    text.textContent = needsRetry
-      ? "The check didn’t finish. Use the card below to try again."
-      : setup.issuer === "bofa" ? "We’ll find the offers available in your Bank of America deals portal." : "We’ll find the offers currently available on your card.";
-  } else if (setup.stage === "review_offers") {
-    if (eyebrow) eyebrow.textContent = "Step 3 of 3";
-    title.textContent = setup.operation?.phase === "adding"
-      ? setup.operation.statusText
-      : `Review your ${issuerName} offers`;
-    text.textContent = setup.operation?.phase === "adding"
-      ? "We’re activating your selections securely in the background."
-      : setup.issuer === "bofa" ? "Select the offers you want to activate. Use an eligible Bank of America card at checkout." : "Choose your card and select the offers you want to activate.";
-  } else if (setup.stage === "sync_rewards") {
-    if (eyebrow) eyebrow.textContent = "Offers are ready";
-    title.textContent = "Connect your rewards";
-    text.textContent = "Connect one rewards program to keep your points, credits, and benefits together.";
-  } else {
-    if (eyebrow) eyebrow.textContent = "Step 1 of 3";
-    title.textContent = "Choose a card issuer";
-    text.textContent = "Start with one issuer. We’ll guide you through the rest.";
+    document.getElementById(issuer + "OffersCard")?.classList.toggle("guided-active-issuer", show);
   }
 }
 
 async function refreshOfferOperationUi() {
   if (!offersFirstUiEnabled) return;
+  const poll = ++offerPollSequence;
   const raw = await chrome.runtime.sendMessage({
     type: "GET_OFFER_OPERATION_STATUS",
   }).catch(() => null);
+  if (!raw || poll <= lastOfferPoll || !offersFirstUiEnabled) return;
+  lastOfferPoll = poll;
   const snapshot = normalizeOfferOperationSnapshot(raw);
+  const previous = latestOfferSnapshot.active;
+  if (snapshot.active) {
+    focusedOutcomeId = null;
+  } else if (previous && issuerHasInlineActivationProgress(previous.issuer)) {
+    // Keep the same result visible as the save settles. Only a new user
+    // check should fetch another list or make a different card actionable.
+    const result = snapshot.history[previous.issuer];
+    if (result?.runId === previous.runId &&
+        (result.phase === "completed" || (result.phase === "cancelled" && result.added > 0))) {
+      focusedOutcomeId = result.runId;
+    }
+  }
+  const saved = Object.values(snapshot.history).some((state) => {
+    const earlier = latestOfferSnapshot.history[state.issuer];
+    return state.saveStatus === "saved" && state.phase !== "adding" && state.phase !== "checking"
+      && earlier?.runId === state.runId && (earlier.saveStatus !== "saved" || earlier.added !== state.added
+        || earlier.phase === "checking" || earlier.phase === "adding");
+  });
   latestOfferSnapshot = snapshot;
+  refreshActiveOfferCounts(saved);
+  renderOfferTabStatus();
   const active = snapshot.active;
 
   if (active) activeOfferRunIds.set(active.issuer, active.runId);
@@ -3546,6 +3635,7 @@ async function refreshOfferOperationUi() {
     && state.added > 0
     && (
       state.phase === "completed"
+      || state.phase === "cancelled" || state.phase === "failed"
       || (state.phase === "ready_to_add" && state.saveStatus === "saved")
     )
     && !usageRefreshedOfferRunIds.has(state.runId)
@@ -3554,6 +3644,7 @@ async function refreshOfferOperationUi() {
     usageRefreshedOfferRunIds.add(completedUsageState.runId);
     offerActivationUsageFetchedAt = 0;
     await refreshOfferActivationUsage(true);
+    if (lastOfferPoll !== poll) return;
   } else {
     void refreshOfferActivationUsage();
   }
@@ -3564,7 +3655,7 @@ async function refreshOfferOperationUi() {
   const activityTitle = document.getElementById("offerActivityTitle");
   const activityDetail = document.getElementById("offerActivityDetail");
   const cancelButton = document.getElementById("offerActivityCancel") as HTMLButtonElement | null;
-  // Chase, Amex, and Citi cards show their own run status, Stop, Cancel, and Done; the banner would repeat them.
+  // Each card-linked issuer already displays its own status and actions.
   const cardOwnsActiveRun = Boolean(active && issuerHasInlineActivationProgress(active.issuer));
   if (activity && activityTitle && activityDetail && active && !cardOwnsActiveRun) {
     activity.hidden = false;
@@ -3580,22 +3671,15 @@ async function refreshOfferOperationUi() {
           : "Already-submitted offers can’t be undone. Stop to switch providers."
         : active.phase === "ready_to_add" ? "Choose offers, view your saved offers, or check another issuer."
         : "Cancel this check to choose another provider.";
-  } else if (activity && (activity.dataset.operationActive === "true" || cardOwnsActiveRun)) {
+  } else if (activity && (activity.dataset.operationActive === "true"
+      || previous?.runId !== active?.runId || previous?.phase !== active?.phase)) {
     activity.hidden = true;
     activity.removeAttribute("data-operation-active");
   }
   if (cancelButton) {
     cancelButton.hidden = !active || active.cancelled || cardOwnsActiveRun;
     cancelButton.disabled = false;
-    cancelButton.textContent = active?.phase === "ready_to_add" ? "Done" : active?.phase === "adding" ? "Stop" : "Cancel";
-  }
-
-  const setup = getOffersSetupState(snapshot, firstSyncCompleted, guidedOfferIssuer, bofaOffersSetup);
-  if (isOffersSetupComplete(setup.stage) && !offersSetupCompleted) {
-    offersSetupCompleted = true;
-    if (offersSetupCompletedStorageKey) {
-      void chrome.storage.local.set({ [offersSetupCompletedStorageKey]: true });
-    }
+    cancelButton.textContent = active?.phase === "adding" ? "Stop" : "Cancel";
   }
 
   renderOffersSetupHierarchy(snapshot);
@@ -3658,10 +3742,16 @@ document.querySelectorAll<HTMLButtonElement>("[data-offer-issuer]").forEach((but
   });
 });
 
-function isBofaOffersBusy() { return bofaOffersSetup.pending || bofaOffersSetup.state?.phase === "checking" || bofaOffersSetup.state?.phase === "activating"; }
+function isBofaOffersBusy() {
+  const { pending, state } = bofaOffersSetup;
+  return pending || state?.phase === "checking" || state?.phase === "activating" || state?.reconnecting === true;
+}
 export function areOtherOfferToolsBusy() { return Boolean(latestOfferSnapshot.active && latestOfferSnapshot.active.phase !== "ready_to_add"); }
 export function updateBofaOffersSetup(state: BofaOffersSetupState) {
+  const prior = bofaOffersSetup.state;
   bofaOffersSetup = state;
+  if (state.state?.saveStatus === "saved" && prior && (prior.saveStatus !== "saved"
+      || prior.runId !== state.state.runId || prior.added !== state.state.added)) refreshActiveOfferCounts(true);
   const unfinished = state.state && !state.state.reviewFinished &&
     ["checking", "ready", "activating"].includes(state.state.phase);
   if (isBofaOffersBusy() || (unfinished && state.state?.runId !== restoredBofaRunId) || (!guidedOfferIssuer && state.state)) guidedOfferIssuer = "bofa";
@@ -3678,43 +3768,26 @@ export function requestBofaOfferCheck(start: () => void) {
   requestOfferCheck("bofa", start);
 }
 
-function completeOffersSetup() {
+function completeOffersSetup(saved: boolean) {
   offersSetupCompleted = true;
   if (offersSetupCompletedStorageKey) {
     void chrome.storage.local.set({ [offersSetupCompletedStorageKey]: true });
   }
-  renderOffersSetupHierarchy(latestOfferSnapshot);
+  const milestone = document.getElementById("offersSetupMilestone");
+  const detail = document.getElementById("offersSetupDetail");
+  if (detail) detail.textContent = saved
+    ? "Your offers are saved. View them in nextcard before you shop."
+    : "You can check offers or connect rewards whenever you’re ready.";
+  if (milestone) milestone.hidden = false;
 }
 
-for (const id of ["offersSetupSkip", "offersSetupUnsupported"]) {
-  document.getElementById(id)?.addEventListener("click", () => {
-    completeOffersSetup();
-    if (id === "offersSetupUnsupported") {
-      (document.getElementById("offersMore") as HTMLDetailsElement | null)?.setAttribute("open", "");
-    }
-  });
-}
-
-document.getElementById("offersRewardsHandoffStart")?.addEventListener("click", (event) => {
-  const button = event.currentTarget as HTMLButtonElement;
-  button.disabled = true;
-  button.textContent = "Opening Rewards…";
-  setDestination("rewards");
-  syncTabPanel?.classList.remove("rewards-handoff-enter");
-  requestAnimationFrame(() => {
-    window.scrollTo({ top: 0, behavior: "auto" });
-    syncTabPanel?.classList.add("rewards-handoff-enter");
-    homeElements.tourTooltip.focus({ preventScroll: true });
-  });
-  window.setTimeout(() => {
-    syncTabPanel?.classList.remove("rewards-handoff-enter");
-    button.disabled = false;
-    button.innerHTML = 'Continue to Rewards <span aria-hidden="true">→</span>';
-  }, 520);
+document.getElementById("dismissSetupMilestone")?.addEventListener("click", () => {
+  document.getElementById("offersSetupMilestone")?.setAttribute("hidden", "");
 });
 
-document.getElementById("offersRewardsHandoffDismiss")?.addEventListener("click", () => {
-  completeOffersSetup();
+document.getElementById("offersSetupSkip")?.addEventListener("click", () => {
+  completeOffersSetup(false);
+  renderOffersSetupHierarchy(latestOfferSnapshot);
 });
 
 document.getElementById("offersCoachmarkDismiss")?.addEventListener("click", () => {
@@ -3847,6 +3920,7 @@ function renderAllProviders(allStates: ProviderStateMap) {
   hotelRenderers.renderMarriott(allStates.marriott);
   airlineRenderers.renderAtmos(allStates.atmos);
   bankRenderers.renderChase(allStates.chase);
+  renderChaseBonus(allStates.chase, primaryWallet);
   airlineRenderers.renderAA(allStates.aa);
   airlineRenderers.renderDelta(allStates.delta);
   airlineRenderers.renderUnited(allStates.united);
@@ -3923,7 +3997,7 @@ function closeOnboardingReplay() {
   if (replayGuideClose) replayGuideClose.hidden = true;
   updateOnboardingSkipVisibility();
   showView("home");
-  requestAnimationFrame(() => replayGuideButton?.focus());
+  requestAnimationFrame(() => document.querySelector<HTMLElement>(".user-menu > summary")?.focus());
 }
 
 replayGuideButton?.addEventListener("click", () => {
@@ -4072,43 +4146,28 @@ function renderRewardsSyncAllState() {
 }
 
 function resetRewardsSyncAllState() {
-  rewardsSyncAllState = {
-    status: "idle",
-    providerIds: [],
-    currentProviderId: null,
-    processedCount: 0,
-    failedCount: 0,
-    startedAt: null,
-    updatedAt: null,
-  };
+  rewardsSyncAllState = idleTravelSync();
   renderRewardsSyncAllState();
   void resetTravelSyncStatus();
 }
 
-async function runRewardsSyncAll(providerIds: ProviderId[]) {
-  if (householdSwitchInFlight || rewardsSyncAllState.status === "running") return;
-
-  const state = await startTravelSync(providerIds);
-  if (!state) return;
-  rewardsSyncAllState = state;
-  destinationRestored = true;
-  setDestination("rewards");
-  showView("home");
-  renderRewardsSyncAllState();
+async function continueAccountSync(providerId: ProviderId, attemptId: string) {
+  const response: unknown = await chrome.runtime.sendMessage({ type: "CONTINUE_HOUSEHOLD_SYNC", provider: providerId, attemptId });
+  await refreshPopupState();
+  return typeof response === "object" && response !== null && "ok" in response && response.ok === true;
 }
 
-function requestRewardsSyncAll(providerIds: ProviderId[]) {
-  requestToolConsent(() => {
-    void runRewardsSyncAll(providerIds);
-  });
-}
-
-async function cancelRewardsSyncAll() {
-  const state = await cancelTravelSync();
-  if (!state) return;
-  rewardsSyncAllState = state;
-  renderRewardsSyncAllState();
-}
+const travelView = createTravelSyncView({
+  requestConsent: (start) => {
+    if (!householdSwitchInFlight && rewardsSyncAllState.status !== "running") requestToolConsent(start);
+  },
+  continueSync: continueAccountSync,
+  setState: (state) => {
+    travelRevision++;
+    rewardsSyncAllState = state;
+  },
+  redraw: renderRewardsSyncAllState,
+});
 
 let upgradeRequestInFlight = false;
 let lastUpgradeRequestAt = 0;
@@ -4136,7 +4195,6 @@ const renderHomeContent = createHomeRenderer({
   getRewardsGuidePreview: () => rewardsGuideQaPreviewActive,
   getExtensionProfile: () => extensionProfile,
   getRewardsSummaries: () => latestRewardsSummaries,
-  getSyncAllState: () => rewardsSyncAllState,
   markFirstSyncCompleted: () => {
     firstSyncCompleted = true;
     chrome.storage.local.set({ firstSyncCompleted: true });
@@ -4161,34 +4219,42 @@ const renderHomeContent = createHomeRenderer({
     resetRewardsSyncAllState();
     void requestSync(providerId);
   },
-  onAccountReady: async (providerId, attemptId) => {
-    const response: unknown = await chrome.runtime.sendMessage({ type: "CONTINUE_HOUSEHOLD_SYNC", provider: providerId, attemptId });
-    await refreshPopupState();
-    return typeof response === "object" && response !== null && "ok" in response && response.ok === true;
-  },
+  onAccountReady: continueAccountSync,
   onSummaryCancelRequested: (providerId) => {
     void chrome.runtime.sendMessage({ type: "CANCEL_SYNC", provider: providerId })
       .then(() => refreshPopupState());
   },
-  onSyncAllRequested: requestRewardsSyncAll,
-  onSyncAllCancelRequested: () => {
-    void cancelRewardsSyncAll();
-  },
+  onSyncAllRequested: travelView.prepare,
 });
 
+let nextConfirmationCheck = 0;
 function positionSyncConfirmation() {
   if (!householdSyncConfirmation || !syncTabPanel) return;
+  if (householdConfirmationBusy) travelElements.exit.disabled = true;
+  const current = rewardsSyncAllState.currentProviderId;
+  if (current && latestProviderStates?.[current].status === "awaiting_confirmation"
+    && current !== displayedConfirmation?.provider && !householdConfirmationBusy
+    && Date.now() >= nextConfirmationCheck) {
+    nextConfirmationCheck = Date.now() + 5000;
+    void refreshHouseholdUi();
+  }
   placeSyncConfirmation({
     confirmation: householdSyncConfirmation,
     provider: displayedConfirmation?.provider ?? null,
-    homeList: homeElements.providerList,
+    homeList: travelElements.panel.hidden ? homeElements.providerList : travelElements.panel,
     fallback: syncTabPanel,
     detailView: document.getElementById(`${currentView}View`),
   });
+  if (householdSyncConfirmationCancel && !correctionReviewOperationId) {
+    const action = householdSyncConfirmation.parentElement === travelElements.current ? "Skip program" : "Cancel";
+    if (householdSyncConfirmationCancel.textContent !== action) householdSyncConfirmationCancel.textContent = action;
+  }
 }
 
-function renderHome(states: Record<ProviderId, ProviderSyncState>) {
-  renderHomeContent(states);
+function renderHome(states: ProviderStateMap) {
+  const showingTravel = travelView.render(rewardsSyncAllState, states);
+  homeElements.providerList.hidden = showingTravel;
+  if (!showingTravel) renderHomeContent(states);
   positionSyncConfirmation();
 }
 
@@ -4206,13 +4272,8 @@ let authConfirmed = false;
 let signedOutPollCount = 0;
 
 function renderPlanBadge() {
-  let badge = document.getElementById("userPlanBadge") as HTMLSpanElement | null;
-  if (!badge) {
-    badge = document.createElement("span");
-    badge.id = "userPlanBadge";
-    badge.className = "user-plan-badge";
-    authElements.userEmail.insertAdjacentElement("afterend", badge);
-  }
+  const badge = document.getElementById("userPlanBadge");
+  if (!badge) return;
 
   const isPro = extensionProfile?.accountLevel === "pro";
   badge.textContent = isPro ? "Pro" : "Free";
@@ -4260,7 +4321,9 @@ function renderAuthState(auth: NextCardAuth | null) {
   if (renderedAccountKey !== null && renderedAccountKey !== accountKey) {
     resetOfferAccountUi();
   }
+  const changedAccount = renderedAccountKey !== accountKey;
   renderedAccountKey = accountKey;
+  if (changedAccount && authConfirmed) void refreshHouseholdUi();
   authConfirmed = true;
 
   // Offers setup starts with the issuer picker; the install guide owns the intro.
@@ -4275,7 +4338,7 @@ function renderAuthState(auth: NextCardAuth | null) {
     return;
   }
 
-  authElements.userAvatar.textContent = getInitials(auth.name);
+  authElements.userAvatar.textContent = getInitials(auth.name?.trim() || auth.email?.split("@")[0] || null);
   authElements.userName.textContent = auth.name ?? "nextcard user";
   authElements.userEmail.textContent = auth.email ?? "";
   renderPlanBadge();
@@ -4398,9 +4461,23 @@ document.addEventListener(
   { passive: false },
 );
 
-footerElements.versionFooter.innerHTML = `v${chrome.runtime.getManifest().version} <span style="opacity:0.7">· changelog</span>`;
-footerElements.versionFooter.addEventListener("click", () => {
-  footerElements.changelog.classList.toggle("visible");
+const manifest = chrome.runtime.getManifest();
+footerElements.versionFooter.textContent = "v" + (manifest.version_name ?? manifest.version) + " · Release notes ↗";
+footerElements.versionFooter.href = chrome.runtime.getURL("src/updates/index.html");
+
+listenForGuidance(({ kind, provider, operationId }) => {
+  if (currentView !== "home" || householdSwitchInFlight) return false;
+  if (activeDestination === "offers") {
+    if (kind === "bofa") return isBofaOffersBusy();
+    return kind === "offers" && isOfferIssuer(provider) && activeOfferRunIds.get(provider) === operationId;
+  }
+  if (kind !== "rewards") return false;
+  if (!travelElements.panel.hidden) {
+    return rewardsSyncAllState.status === "running" && rewardsSyncAllState.currentProviderId === provider;
+  }
+  return Object.entries(latestProviderStates ?? {}).some(([id, state]) =>
+    id === provider && (state.status === "waiting_for_login" || state.status === "detecting_login"
+      || state.status === "extracting") && (!state.accountPreparation || state.accountPreparation.attemptId === operationId));
 });
 
 async function refreshInstallGuideContext() {
@@ -4421,9 +4498,13 @@ async function refreshInstallGuideContext() {
 }
 
 async function refreshPopupState() {
+  const revision = walletRevision;
+  const requestedTravelRevision = travelRevision;
   try {
     const snapshot = await pollPopupSnapshot();
+    if (revision !== walletRevision) return;
     if (!snapshot.auth) await refreshInstallGuideContext();
+    if (revision !== walletRevision) return;
     if (!snapshot.auth && !authConfirmed) {
       signedOutPollCount += 1;
       if (signedOutPollCount < SIGNED_OUT_CONFIRMATION_POLLS) return;
@@ -4436,7 +4517,9 @@ async function refreshPopupState() {
     if (!snapshot.auth || !snapshot.allStates) return;
 
     latestProviderStates = snapshot.allStates;
-    rewardsSyncAllState = snapshot.travelSyncState;
+    if (snapshot.travelSyncState && requestedTravelRevision === travelRevision) {
+      rewardsSyncAllState = snapshot.travelSyncState;
+    }
     renderHome(snapshot.allStates);
     renderAllProviders(snapshot.allStates);
     setHouseholdSyncButtonsEnabled(
@@ -4557,13 +4640,14 @@ async function initializePopup() {
   }
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (
-      areaName === "local"
-      && (
-        "pending_household_sync_confirmation_v2" in changes
-        || "nextcard_household_context_v2" in changes
-      )
-    ) {
+    if (areaName !== "local") return;
+    if (HOUSEHOLD_SELECTED_MEMBER_STORAGE_KEY in changes && !householdSwitchInFlight) {
+      // A second window can change the selected member while this panel
+      // has a wallet read in flight. Clear the old account before repainting.
+      resetOfferAccountUi();
+      latestProviderStates = null;
+      void refreshHouseholdUi().then(refreshPopupState);
+    } else if ("pending_household_sync_confirmation_v2" in changes || HOUSEHOLD_CONTEXT_STORAGE_KEY in changes) {
       void refreshHouseholdUi();
     }
   });
@@ -4577,12 +4661,30 @@ void initializePopup();
 
 async function finishOfferReview(issuer: string, viewOffers = false) {
   const active = latestOfferSnapshot.active;
+  if (viewOffers) {
+    if (issuer === "bofa") {
+      const state = bofaOffersSetup.state;
+      const merchant = (state?.phase === "completed" || state?.phase === "cancelled") && state.saveStatus === "saved" && state.activatedIds?.length === 1
+        ? state.offers.find((offer) => offer.issuerOfferId === state.activatedIds?.[0])?.merchantName
+        : null;
+      return openOffers(merchant, state?.saveStatus === "saved" && state.added && state.activationTimes?.length
+        ? { issuer: "bankofamerica", instants: state.activationTimes } : undefined);
+    }
+    const result = isOfferIssuer(issuer) ? latestOfferSnapshot.history[issuer] : null;
+    return openOffers(result?.saveStatus === "saved" ? result.activatedMerchant : null,
+      result ? savedOfferActivation(result) : undefined);
+  }
+  if (isOfferIssuer(issuer) && latestOfferSnapshot.history[issuer]?.runId === focusedOutcomeId) {
+    focusedOutcomeId = null;
+    renderBackgroundOwnedIssuerState(latestOfferSnapshot);
+    document.getElementById(issuer + "OffersRunAgainBtn")?.focus({ preventScroll: true });
+    return;
+  }
   if (active?.issuer === issuer && active.phase === "ready_to_add") {
     const result = await chrome.runtime.sendMessage({ type: "FINISH_OFFER_REVIEW", runId: active.runId });
     if (!result?.ok) return;
     activeOfferRunIds.delete(active.issuer);
   }
-  if (viewOffers) await chrome.tabs.create({ url: RECENTLY_ADDED_OFFERS_URL });
   await refreshOfferOperationUi();
 }
 
@@ -4595,11 +4697,24 @@ document.addEventListener("click", (event) => {
 });
 
 const accountOptions = document.querySelector(".user-menu");
+document.addEventListener("click", (event) => {
+  if (accountOptions instanceof HTMLDetailsElement && accountOptions.open && event.target instanceof Node && !accountOptions.contains(event.target)) accountOptions.open = false;
+});
+document.getElementById("offerConfirmModal")?.addEventListener("keydown", (event) => {
+  if (event.key !== "Tab" || !(event.currentTarget instanceof HTMLElement)) return;
+  const stops = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+    '[tabindex="0"]:not([hidden]), button:not(:disabled)',
+  ));
+  const current = stops.findIndex((stop) => stop === document.activeElement);
+  event.preventDefault();
+  stops[(current + (event.shiftKey ? -1 : 1) + stops.length) % stops.length]?.focus();
+});
 accountOptions?.addEventListener("click", (event) => {
-  if (accountOptions instanceof HTMLDetailsElement && event.target instanceof Element && event.target.closest("button")) accountOptions.open = false;
+  if (accountOptions instanceof HTMLDetailsElement && event.target instanceof Element && event.target.closest("button") && !event.target.closest("#profileSettings")) accountOptions.open = false;
 });
 accountOptions?.addEventListener("keydown", (event) => {
   if (event instanceof KeyboardEvent && event.key === "Escape" && accountOptions instanceof HTMLDetailsElement) {
+    if (typeof CSS !== "undefined" && CSS.supports("selector(select:open)") && householdMemberSelect?.matches(":open")) return;
     accountOptions.open = false;
     const summary = accountOptions.querySelector("summary");
     if (summary instanceof HTMLElement) summary.focus();

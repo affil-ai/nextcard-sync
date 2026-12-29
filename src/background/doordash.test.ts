@@ -267,7 +267,7 @@ it("allows the dedicated popup listener to reply without exposing checks to cont
     error: "Select a DoorDash tab first.",
   });
 });
-it("blocks saving when the selected Nextcard profile changes after capture", async () => {
+it.each(["profile change", "existing connection"])("blocks DoorDash saves after a %s", async (scenario) => {
   vi.spyOn(auth, "getAuth").mockResolvedValue({
     token: "synthetic-nextcard-token",
     name: null,
@@ -315,7 +315,9 @@ it("blocks saving when the selected Nextcard profile changes after capture", asy
     listener({ type: "DOORDASH_TEST_CHECK", tabId: 1 }, sender, resolve),
   );
   expect(captured).toMatchObject({ ok: true });
-  scope.mockResolvedValue({
+  if (scenario === "existing connection") {
+    fetcher.mockResolvedValue(Response.json({ ok: false, code: "account_already_connected" }, { status: 409 }));
+  } else scope.mockResolvedValue({
     accountScopeId: "household",
     memberId: "other-member",
     memberDisplayName: "Other",
@@ -329,6 +331,13 @@ it("blocks saving when the selected Nextcard profile changes after capture", asy
       resolve,
     ),
   );
+  if (scenario === "existing connection") {
+    expect(response).toMatchObject({
+      ok: false, code: "account_already_connected", error: expect.stringContaining("different card"),
+    });
+    expect(fetcher).toHaveBeenCalledOnce();
+    return;
+  }
   expect(response).toMatchObject({
     ok: false,
     error: expect.stringContaining("profile changed"),

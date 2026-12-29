@@ -12,7 +12,7 @@
 
 import type { LoginState } from "../lib/types";
 import { createContentScriptRunControl } from "../lib/content-script-run-control";
-import { showOverlay, updateOverlay, updateOverlayProgress } from "../lib/overlay";
+import { updateOverlayProgress } from "../lib/overlay";
 import { createLoginStateMonitor, isMfaPage } from "../lib/login-state-monitor";
 import {
   isLikelyCapitalOneCardTile,
@@ -289,7 +289,6 @@ async function runExtraction(attemptId: string) {
   await runControl.sendMessage(attemptId, { type: "LOGIN_STATE", state: loginState });
 
   if (loginState !== "logged_in") {
-    showOverlay(loginState === "mfa_challenge" ? "mfa_challenge" : "waiting_for_login", "capitalone");
     await runControl.sendMessage(attemptId, {
       type: "STATUS_UPDATE",
       status: "waiting_for_login",
@@ -299,7 +298,6 @@ async function runExtraction(attemptId: string) {
     return;
   }
 
-  updateOverlay("extracting", "capitalone");
   updateOverlayProgress("Reading Capital One rewards...");
   const url = window.location.href.toLowerCase();
 
@@ -390,34 +388,5 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-let syncActive = false;
-const monitor = createLoginStateMonitor({
-  provider: "capitalone",
-  detectLoginState,
-  onStateChange(newState) {
-    if (!syncActive) return;
-    if (newState === "logged_in") {
-      updateOverlay("extracting", "capitalone");
-    } else if (newState === "mfa_challenge") {
-      updateOverlay("mfa_challenge", "capitalone");
-    } else {
-      updateOverlay("waiting_for_login", "capitalone");
-    }
-  },
-});
+const monitor = createLoginStateMonitor({ provider: "capitalone", detectLoginState });
 monitor.start();
-const initialState = monitor.getState();
-chrome.runtime.sendMessage({ type: "GET_PROVIDER_STATUS", provider: "capitalone" }, (r) => {
-  const s = r?.status;
-  if (r?.accountPreparation) {
-    syncActive = true;
-    showOverlay("account_check", "capitalone");
-  } else if ((s === "extracting" || s === "detecting_login" || s === "waiting_for_login") && initialState === "logged_in") {
-    syncActive = true;
-    showOverlay("extracting", "capitalone");
-    if (typeof r?.progressMessage === "string") updateOverlayProgress(r.progressMessage);
-  } else if (s === "waiting_for_login" || s === "detecting_login" || s === "extracting") {
-    syncActive = true;
-    showOverlay(initialState === "mfa_challenge" ? "mfa_challenge" : "waiting_for_login", "capitalone");
-  }
-});

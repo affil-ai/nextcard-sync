@@ -1,3 +1,4 @@
+import type { BofaPortalState } from "../providers/bofa-offers";
 import { readReviewOffers, type ReviewOffer } from "./offer-selection";
 import {
   householdOperationScopesMatch,
@@ -49,6 +50,8 @@ export interface OfferOperationState {
   selectedCardKeys: string[];
   total: number | null;
   added: number;
+  activatedMerchant?: string | null;
+  activationRecordedAt?: string;
   failed: number;
   unverified?: number;
   processed?: number;
@@ -65,6 +68,38 @@ export interface OfferOperationState {
 export interface OfferOperationSnapshot {
   active: OfferOperationState | null;
   history: Partial<Record<OfferIssuer, OfferOperationState>>;
+}
+
+export interface OfferActivationLink {
+  issuer: OfferIssuer | "bankofamerica";
+  instants: number[];
+}
+
+export function hasSavedActivations(state: OfferOperationState | BofaPortalState) {
+  return (state.phase === "completed" || state.phase === "cancelled") &&
+    state.added > 0 && state.saveStatus === "saved";
+}
+
+export function savedOfferActivation(state: OfferOperationState) {
+  if (!hasSavedActivations(state) || !state.activationRecordedAt) return;
+  return { issuer: state.issuer, instants: [Date.parse(state.activationRecordedAt)] };
+}
+
+export function offersDashboardUrl(memberId?: string | null, merchant?: string | null, activation?: OfferActivationLink) {
+  const url = new URL("/dashboard/offers", __NEXTCARD_URL__);
+  url.searchParams.set("sort", JSON.stringify([{ id: "recent", desc: true }]));
+  if (memberId) {
+    url.searchParams.set("member", memberId);
+    url.searchParams.set("assignedTo", memberId);
+  }
+  if (merchant) url.searchParams.set("q", merchant);
+  if (activation) {
+    // The dashboard displays 100 groups per page. Bound the portal link to
+    // the most recent confirmed records. Other issuers have one batch time.
+    const times = [...new Set(activation.instants)].filter((time) => /^\d{13}$/.test(String(time))).slice(-100);
+    if (times.length) url.searchParams.set("activation", [activation.issuer, ...times].join("."));
+  }
+  return url.toString();
 }
 
 export const OFFER_OPERATION_STORAGE_KEY = "nextcard_offer_operation_snapshot_v1";
@@ -123,21 +158,6 @@ export function isOfferResultFresh(
   if (state.phase !== "ready_to_add" || !state.checkedAt) return false;
   const checkedAt = new Date(state.checkedAt).getTime();
   return Number.isFinite(checkedAt) && now - checkedAt <= OFFER_RESULT_FRESHNESS_MS;
-}
-
-export function isOfferCompletionContinuing(state: OfferOperationState) {
-  return (
-    state.phase === "completed"
-    && state.added > 0
-    && (state.unverified ?? 0) === 0
-    && state.cards.length > 0
-    && state.selectedCardKeys.length > 0
-    && (
-      state.saveStatus === "saving"
-      || state.saveStatus === "saved"
-      || state.saveStatus === "queued_for_retry"
-    )
-  );
 }
 
 export function createOfferOperation(
@@ -244,7 +264,7 @@ function normalizeCard(value: unknown): OfferOperationCard | null {
     key: value.key.slice(0, 160),
     name: value.name.replace(/\s+/g, " ").trim().slice(0, 80) || "Card",
     lastDigits:
-      typeof value.lastDigits === "string" && /^\d{4}$/.test(value.lastDigits)
+      typeof value.lastDigits === "string" && /^\d{4,5}$/.test(value.lastDigits)
         ? value.lastDigits
         : null,
     availableCount:
@@ -316,6 +336,10 @@ export function normalizeOfferOperation(value: unknown): OfferOperationState | n
       : [],
     total: typeof value.total === "number" && value.total >= 0 ? value.total : null,
     added: typeof value.added === "number" && value.added >= 0 ? value.added : 0,
+    activationRecordedAt: typeof value.activationRecordedAt === "string" && Number.isFinite(Date.parse(value.activationRecordedAt))
+      ? value.activationRecordedAt : undefined,
+    activatedMerchant: value.added === 1 && typeof value.activatedMerchant === "string"
+      ? value.activatedMerchant.trim().slice(0, 160) : null,
     unverified: typeof value.unverified === "number" && value.unverified >= 0 ? value.unverified : 0,
     processed: typeof value.processed === "number" && Number.isFinite(value.processed) && value.processed >= 0 ? Math.floor(value.processed) : 0,
     verifying: value.verifying === true,
@@ -410,20 +434,6 @@ export function getOfferOperationStatusText(
     case "failed":
       return state.error ?? `Couldn’t check ${issuerName}`;
   }
-}
-
-export function getOfferPostEnrollmentNextStep(state: OfferOperationState) {
-  const hasRemainingOffers = state.cards.some(
-    (card) => card.availableCount != null && card.availableCount > 0,
-  );
-  if (hasRemainingOffers) return "Choose more offers, view your offers, or select Done.";
-
-  const hasCompleteCounts = state.cards.length > 0 && state.cards.every(
-    (card) => card.countStatus === "complete" && card.availableCount === 0,
-  );
-  return hasCompleteCounts
-    ? "All currently available offers have been added."
-    : "Refresh the card list to check for any offers still available.";
 }
 
 export function getOfferSaveStatusText(

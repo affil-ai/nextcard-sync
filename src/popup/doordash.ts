@@ -1,10 +1,14 @@
 import { z } from "zod";
 import { getAuth } from "../lib/auth";
+import { openDashboard } from "../lib/dashboard-navigation";
+import { getDisplayedRewardsMemberId } from "./state";
+import { formatRelativeTime } from "./renderers/shared";
 import {
   getStoredHouseholdContext,
   getSelectedHouseholdMember,
   HOUSEHOLD_CONTEXT_STORAGE_KEY,
   HOUSEHOLD_SELECTED_MEMBER_STORAGE_KEY,
+  type HouseholdExtensionMember,
 } from "../lib/household-context";
 import {
   assessDoorDashUsage,
@@ -21,6 +25,14 @@ import {
   type DoorDashSnapshot,
 } from "../providers/doordash";
 
+function openDoorDashDashboard(destination: "cards" | "credits") {
+  const url = new URL("/dashboard/" + destination, __NEXTCARD_URL__);
+  const memberId = getDisplayedRewardsMemberId();
+  if (memberId) url.searchParams.set("member", memberId);
+  if (destination === "credits") url.searchParams.set("q", "DoorDash");
+  void openDashboard(url.toString());
+}
+
 const dashPassUrl = "https://www.doordash.com/manage-subscription";
 
 const viewStoragePrefix = "nextcard_doordash_provider_view_v2::";
@@ -29,6 +41,32 @@ const savedViewSchema = z.object({
   cardLabel: z.string(),
   snapshot: doorDashSnapshotSchema,
 });
+
+function viewScopeKey(signedInAt: string, accountScopeId?: string, member?: HouseholdExtensionMember | null) {
+  return JSON.stringify([signedInAt, accountScopeId ?? null, member?.id ?? null, member?.lifecycleVersion ?? null]);
+}
+
+// A saved view is evidence of a previous sync in this login, never permission
+// to move a connection. Only the selected profile's live reply can link a card.
+async function previouslySyncedMember(accountKey: string | null, selectedId: string) {
+  if (!accountKey) return null;
+  const auth = await getAuth();
+  const context = await getStoredHouseholdContext();
+  if (!auth?.signedInAt || !context?.householdActivated || !context.capabilities.householdReads) return null;
+  const selected = await getSelectedHouseholdMember(context);
+  if (selected?.id !== selectedId) return null;
+  const candidates = context.members.map(member => ({
+    member,
+    key: viewScopeKey(auth.signedInAt, context.accountScopeId, member),
+  }));
+  const views = await chrome.storage.local.get(candidates.map(({ key }) => viewStoragePrefix + key));
+  const matches = candidates.filter(({ key }) => {
+    const view = savedViewSchema.safeParse(views[viewStoragePrefix + key]);
+    return view.success && view.data.scopeKey === key && view.data.snapshot.accountKey === accountKey;
+  });
+  const previous = matches.length === 1 ? matches[0]?.member : null;
+  return previous && previous.id !== selectedId ? previous.id : null;
+}
 
 async function openDashPassPage(tabId: number | undefined, onSignIn: (tabId: number) => void) {
   const tab =
@@ -123,21 +161,29 @@ export function mountDoorDashProvider() {
   header.setAttribute("aria-controls", body.id);
   function expand(expanded: boolean) {
     body.hidden = !expanded;
+    header.setAttribute("aria-expanded", String(expanded));
   }
   function revealResults() {
-    expand(true);
-    panel.scrollIntoView?.({
+    expand(!panel.classList.contains("is-connected"));
+    (panel.closest(".benefit-connections") ?? panel).scrollIntoView?.({
       block: "start",
       behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
     });
   }
-  header.addEventListener("click", () => check.click());
+  header.setAttribute("aria-expanded", "false");
+  header.addEventListener("click", () => {
+    if (panel.getAttribute("aria-busy") === "true") return;
+    if (!body.hidden) expand(false);
+    else if (snapshot) expand(true);
+    else check.click();
+  });
   const tabLabel = document.createElement("label");
   tabLabel.htmlFor = "doorDashTab";
   tabLabel.textContent = "Choose your DoorDash account tab";
   tabLabel.hidden = true;
   const select = document.createElement("select");
   select.id = "doorDashTab";
+  select.name = "doorDashTab";
   select.setAttribute("aria-label", "DoorDash account tab to check");
   const refresh = document.createElement("button");
   refresh.type = "button";
@@ -151,24 +197,26 @@ export function mountDoorDashProvider() {
   status.id = "doorDashStatus";
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
-  const benefits = document.createElement("div");
+  const membership = document.createElement("div");
+  membership.className = "doordash-membership";
+  const benefits = document.createElement("section");
   benefits.className = "doordash-benefits";
   const creditRows = document.createElement("div");
   creditRows.id = "doorDashCreditRows";
   const saveBox = document.createElement("div");
+  saveBox.className = "doordash-card-picker";
   saveBox.hidden = true;
   const cardLabel = document.createElement("label");
   cardLabel.htmlFor = "doorDashCard";
-  cardLabel.textContent = "nextcard card";
+  cardLabel.textContent = "Linked card in nextcard";
   const cardSelect = document.createElement("select");
   cardSelect.id = "doorDashCard";
+  cardSelect.name = "doorDashCard";
   const save = document.createElement("button");
   save.type = "button";
   save.id = "doorDashSave";
   save.className = "sync-btn";
   save.textContent = "Save connection";
-  const help = document.createElement("p");
-  help.textContent = "Saves availability to nextcard.";
   const mismatch = document.createElement("p");
   mismatch.id = "doorDashCardMismatch";
   mismatch.setAttribute("role", "alert");
@@ -178,14 +226,83 @@ export function mountDoorDashProvider() {
   manageCards.className = "tool-link-btn";
   manageCards.textContent = "Manage cards";
   manageCards.addEventListener("click", () => {
-    void chrome.tabs.create({ url: `${__NEXTCARD_URL__}/dashboard/cards`, active: true });
+    openDoorDashDashboard("cards");
   });
-  saveBox.append(cardLabel, cardSelect, mismatch, manageCards, save, help);
+  const profileSelect = document.getElementById("householdMemberSelect");
+  function availableProfilePicker() {
+    if (!(profileSelect instanceof HTMLSelectElement) || profileSelect.disabled || profileSelect.closest("[hidden]"))
+      return null;
+    return Array.from(profileSelect.options).filter((option) => !option.disabled).length > 1
+      ? profileSelect : null;
+  }
+  const switchProfile = document.createElement("button");
+  switchProfile.type = "button";
+  switchProfile.className = "tool-link-btn";
+  switchProfile.textContent = "Switch profile";
+  switchProfile.hidden = true;
+  switchProfile.addEventListener("click", (event) => {
+    const picker = availableProfilePicker();
+    if (!picker) return;
+    // The primary profile's picker lives in the account menu, which closes on outside clicks.
+    event.stopPropagation();
+    const menu = picker.closest("details.user-menu");
+    if (menu instanceof HTMLDetailsElement) menu.open = true;
+    picker.focus();
+    try {
+      picker.showPicker?.();
+    } catch {
+      // The focused select remains usable when the browser blocks opening a native picker.
+    }
+  });
+  const cardActions = document.createElement("div");
+  cardActions.className = "doordash-card-actions";
+  cardActions.append(save, switchProfile, manageCards);
+  saveBox.append(cardLabel, cardSelect, mismatch, cardActions);
   const actions = document.createElement("div");
   actions.className = "doordash-actions";
   actions.append(refresh);
   header.append(icon, info, arrow);
-  body.append(tabLabel, select, actions, status, saveBox, benefits, check);
+  const profileChoice = document.createElement("div");
+  profileChoice.className = "doordash-profile-choice";
+  profileChoice.hidden = true;
+  function offerPreviousProfile(memberId: string) {
+    const picker = availableProfilePicker();
+    const previous = picker && Array.from(picker.options).find(option => option.value === memberId && !option.disabled);
+    if (!picker || !previous || picker.value === memberId) return false;
+    const selectedId = picker.value;
+    const prompt = document.createElement("strong");
+    prompt.textContent = "Check your profile";
+    const help = document.createElement("p");
+    help.textContent = `This DoorDash login last synced to ${previous.label}. Switch back, or sign in to a different DoorDash account and check again.`;
+    const usePrevious = document.createElement("button");
+    usePrevious.type = "button";
+    usePrevious.className = "sync-btn";
+    usePrevious.textContent = `Switch to ${previous.label}`;
+    usePrevious.addEventListener("click", () => {
+      if (availableProfilePicker() !== picker || picker.value !== selectedId ||
+          !picker.contains(previous) || previous.disabled || previous.value !== memberId) return;
+      picker.value = memberId;
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "tool-link-btn";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => {
+      resetConnection();
+      header.focus();
+    });
+    profileChoice.replaceChildren(prompt, help, usePrevious, cancel);
+    profileChoice.hidden = false;
+    membership.replaceChildren();
+    benefits.hidden = true;
+    status.textContent = "";
+    return true;
+  }
+  const links = document.createElement("div");
+  links.className = "doordash-links";
+  links.append(check);
+  body.append(tabLabel, select, actions, profileChoice, membership, status, saveBox, benefits);
   const usageBox = document.createElement("div");
   usageBox.hidden = true;
   const usageLabel = document.createElement("label");
@@ -193,11 +310,13 @@ export function mountDoorDashProvider() {
   usageLabel.textContent = "Credit";
   const usageCredit = document.createElement("select");
   usageCredit.id = "doorDashUsageCredit";
+  usageCredit.name = "doorDashUsageCredit";
   const countLabel = document.createElement("label");
   countLabel.htmlFor = "doorDashUsageCount";
   countLabel.textContent = "Total uses this period";
   const usageCount = document.createElement("select");
   usageCount.id = "doorDashUsageCount";
+  usageCount.name = "doorDashUsageCount";
   const confirmUsageButton = document.createElement("button");
   confirmUsageButton.type = "button";
   confirmUsageButton.className = "sync-btn";
@@ -214,12 +333,11 @@ export function mountDoorDashProvider() {
     confirmUsageButton,
     cancelUsage,
   );
-  body.append(usageBox);
+  body.append(usageBox, links);
   panel.append(header, body);
   let snapshot: DoorDashSnapshot | null = null;
   const matchedCardIds = new Set<string>();
   let usageOptions: DoorDashUsageOption[] = [];
-  let usageEntry: HTMLButtonElement | null = null;
   let busy = false;
   let revision = 0;
   let overlayTabId: number | null = null;
@@ -244,12 +362,7 @@ export function mountDoorDashProvider() {
     const context = await getStoredHouseholdContext();
     const member = context ? await getSelectedHouseholdMember(context) : null;
     if (context?.householdActivated && !member) return null;
-    return JSON.stringify([
-      auth.signedInAt,
-      context?.accountScopeId ?? null,
-      member?.id ?? null,
-      member?.lifecycleVersion ?? null,
-    ]);
+    return viewScopeKey(auth.signedInAt, context?.accountScopeId, member);
   }
   async function restoreConnection() {
     const expectedRevision = revision;
@@ -266,38 +379,59 @@ export function mountDoorDashProvider() {
       )
         return;
       snapshot = cached.data.snapshot;
-      subtitle.textContent = cached.data.cardLabel;
-      synced.textContent = `Synced ${new Date(snapshot.checkedAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`;
-      check.textContent = "Refresh";
       render(snapshot);
-      appendDashboardLink();
+      showConnected(cached.data.cardLabel, `Synced ${formatRelativeTime(snapshot.checkedAt)}`);
     } catch {
       // A missing local summary never prevents an explicit backend sync.
     }
   }
-  function appendDashboardLink() {
-    if (benefits.querySelector("#doorDashDashboard")) return;
+  function showConnected(card: string, message: string) {
+    membership.replaceChildren();
+    saveBox.hidden = true;
+    status.textContent = "";
+    // Keep the last four digits with the preceding card name or nickname.
+    subtitle.textContent = card.replace(/ · (\d{4})$/, "\u00a0·\u00a0$1");
+    synced.textContent = message;
+    info.append(synced, subtitle);
+    header.setAttribute("aria-label", "DoorDash credit details");
+    panel.classList.add("is-connected");
+    check.textContent = "Sync again";
+    check.className = "rewards-summary-primary rewards-summary-sync";
+    links.className = "rewards-summary-actions";
+    panel.append(links);
+    if (links.querySelector("#doorDashDashboard")) return;
     const dashboard = document.createElement("button");
     dashboard.type = "button";
     dashboard.id = "doorDashDashboard";
-    dashboard.className = "tool-link-btn";
-    dashboard.textContent = "View in nextcard";
-    dashboard.addEventListener("click", () => {
-      void chrome.tabs.create({
-        url: `${__NEXTCARD_URL__}/dashboard/credits`,
-        active: true,
-      });
-    });
-    benefits.append(dashboard);
+    dashboard.className = "rewards-summary-secondary rewards-summary-details";
+    dashboard.textContent = "View in nextcard ↗";
+    dashboard.setAttribute("aria-label", "View DoorDash credits in nextcard");
+    dashboard.addEventListener("click", () => openDoorDashDashboard("credits"));
+    links.append(dashboard);
   }
   function clearResult() {
     snapshot = null;
+    header.setAttribute("aria-label", "Connect DoorDash");
+    check.textContent = "Connect";
+    panel.classList.remove("is-connected");
+    profileChoice.hidden = true;
+    profileChoice.replaceChildren();
+    info.append(subtitle, synced);
+    membership.replaceChildren();
+    links.querySelector("#doorDashDashboard")?.remove();
+    links.className = "doordash-links";
+    check.className = "tool-link-btn doordash-refresh-button";
+    body.append(links);
+    subtitle.textContent = "Chase credits";
+    synced.textContent = "";
+    delete status.dataset.state;
     usageBox.hidden = true;
     usageOptions = [];
-    usageEntry = null;
     benefits.replaceChildren();
+    creditRows.replaceChildren();
     saveBox.hidden = true;
     save.hidden = false;
+    switchProfile.hidden = true;
     matchedCardIds.clear();
     cardSelect.replaceChildren();
     mismatch.hidden = true;
@@ -305,7 +439,9 @@ export function mountDoorDashProvider() {
   }
   async function refreshTabs() {
     const selected = select.value;
+    const currentRevision = revision;
     const tabs = await chrome.tabs.query({ url: "https://www.doordash.com/*" });
+    if (currentRevision !== revision) return;
     select.replaceChildren();
     for (const tab of tabs) {
       if (tab.id === undefined) continue;
@@ -323,65 +459,99 @@ export function mountDoorDashProvider() {
     select.hidden = select.options.length < 2;
     tabLabel.hidden = select.hidden;
     refresh.hidden = select.options.length < 2;
+    actions.hidden = refresh.hidden;
     check.disabled = busy;
   }
   function renderCreditRows(rows: DoorDashCreditRow[]) {
     creditRows.replaceChildren();
-    usageEntry = null;
     if (!rows.length) {
-      creditRows.textContent = "Credit terms need review. Choose a matching card or sync again.";
+      creditRows.textContent = "We couldn’t confirm the credits for this account.";
       return;
     }
-    const currency = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 0, maximumFractionDigits: 2 });
+    const dollars = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumFractionDigits: 0 });
+    const cents = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
+    const money = (amount: number) => (Number.isInteger(amount) ? dollars : cents).format(amount);
     for (const row of rows) {
       const item = document.createElement("article");
       item.className = "doordash-credit-row";
       const title = document.createElement("strong");
-      title.textContent = `${row.label} · ${row.maxUses > 1 ? `${row.maxUses} × ${currency.format(row.amountPerUse)} credits` : currency.format(row.amountPerUse)}`;
+      const label = document.createElement("span");
+      label.textContent = row.label;
+      const amount = document.createElement("span");
+      amount.textContent = row.maxUses > 1 ? `${row.maxUses} × ${money(row.amountPerUse)} credits` : money(row.amountPerUse);
+      title.append(label, amount);
       const period = document.createElement("p");
       const end = new Date(`${row.periodEnd}T12:00:00Z`);
       period.textContent = row.frequency === "quarterly"
         ? `Quarterly · Q${Math.floor(end.getUTCMonth() / 3) + 1} ${end.getUTCFullYear()}`
         : `Monthly · ${end.toLocaleDateString(undefined, { month: "long", year: "numeric", timeZone: "UTC" })}`;
       item.append(title, period);
+      if (row.individualUseSavings !== undefined) {
+        const savings = row.individualUseSavings;
+        for (let index = 0; index < row.maxUses; index++) {
+          const amount = savings?.[index];
+          const slot = document.createElement("div");
+          slot.className = "doordash-credit-use";
+          slot.dataset.used = String(amount != null);
+          slot.dataset.source = amount != null ? "recorded" : "unknown";
+          const usage = amount != null ? `${money(amount)} saved` : savings ? "No use recorded" : "Breakdown unavailable";
+          const allowance = document.createElement("span");
+          allowance.textContent = `Credit ${index + 1} · up to ${money(row.amountPerUse)}`;
+          const result = document.createElement("strong");
+          result.textContent = usage;
+          slot.append(allowance, result);
+          item.append(slot);
+        }
+        const note = document.createElement("p");
+        note.textContent = !savings
+          ? (row.recordedAmount == null ? "" : money(row.recordedAmount) + " recorded. ") + "Check your orders for individual savings."
+          : row.availability === "available" ? "DoorDash shows an available promo."
+          : row.availability === "likely_used" ? "DoorDash no longer shows this promo. Check your orders for exact savings."
+          : "Check your orders for exact savings.";
+        item.append(note);
+        creditRows.append(item);
+        continue;
+      }
       const exhausted = row.availability === "likely_used";
-      const visibleUses = exhausted ? row.maxUses : row.maxUses > 1 ? Math.min(row.recordedUses ?? 0, row.maxUses) : 1;
-      for (let index = 0; index < visibleUses; index++) {
-        const recorded = row.recordedUses !== null && row.recordedUses !== undefined && index < row.recordedUses;
+      for (let index = 0; index < row.maxUses; index++) {
+        const recorded = index < (row.recordedUses ?? 0);
         const inferred = !recorded && exhausted;
-        const used = recorded || inferred;
-        const state = used ? "Used" : row.availability === "likely_used" ? "Likely used" : row.availability === "available" && row.maxUses === 1 ? "Available" : "Usage unknown";
+        // An available campaign confirms at least one use, never every slot.
+        const available = row.availability === "available" && index === (row.recordedUses ?? 0);
+        const state = recorded ? "Used" : inferred ? "Likely used" : available ? "Available"
+          : row.maxUses > 1 ? "Unconfirmed" : "Usage unknown";
         const slot = document.createElement("div");
         slot.className = "doordash-credit-use";
-        slot.dataset.used = String(used);
-        slot.dataset.source = recorded ? "recorded" : inferred ? "inferred" : "unknown";
+        slot.dataset.used = String(recorded);
+        slot.dataset.source = recorded ? "recorded" : inferred ? "inferred" : available ? "available" : "unknown";
         if (inferred) slot.title = "Inferred from DoorDash promo availability, not a recorded redemption.";
         slot.setAttribute("aria-label", `${row.label}, use ${index + 1} of ${row.maxUses}: ${state}`);
-        slot.textContent = `${used ? "✓" : "○"} ${row.maxUses > 1 ? `${currency.format(row.amountPerUse)} · ` : ""}${state}`;
+        if (row.maxUses > 1) {
+          const credit = document.createElement("span");
+          credit.textContent = `Credit ${index + 1} · ${money(row.amountPerUse)}`;
+          slot.append(credit);
+        }
+        const badge = document.createElement("strong");
+        badge.textContent = state;
+        slot.append(badge);
         item.append(slot);
       }
       if (row.maxUses > 1) {
         const remaining = row.maxUses - (row.recordedUses ?? 0);
-        if (row.availability === "available" && remaining > 0) {
-          const status = document.createElement("div");
-          status.className = "doordash-credit-use doordash-credit-status";
-          status.textContent = "○ Available";
-          item.append(status);
-        }
         const note = document.createElement("p");
         note.className = "doordash-credit-availability";
         note.textContent = (row.recordedUses ?? 0) >= row.maxUses
           ? `All ${row.maxUses} credits marked as used.`
           : row.availability === "available"
-            ? remaining === 1 ? "1 credit remaining" : `1 or ${remaining} credits remaining`
+            ? remaining === 1 ? "1 credit remaining" : `1 to ${remaining} credits remaining`
             : row.availability === "likely_used"
-              ? `${row.maxUses} of ${row.maxUses} credits used.`
+              ? `DoorDash no longer shows this promo. Check your orders to confirm usage.`
               : "Availability could not be confirmed.";
         item.append(note);
       }
       if (row.recordedUses === null && row.recordedAmount) {
         const note = document.createElement("p");
-        note.textContent = `${currency.format(row.recordedAmount)} recorded. Exact uses unknown.`;
+        note.textContent = `${money(row.recordedAmount)} recorded. Exact uses unknown.`;
         item.append(note);
       }
       const confirmedAvailable = row.availability === "available";
@@ -408,28 +578,66 @@ export function mountDoorDashProvider() {
       if (!response.ok) throw new Error(response.error);
       const frequency = assessDoorDashUsage(snapshot).frequency;
       if (!frequency) throw new Error("Promo frequency unknown");
-      renderCreditRows(response.options.map((option) => ({ ...option, key: option.cardCreditId, frequency, availability: option.availability ?? "unknown" })));
+      const options = response.options.map((option): DoorDashCreditRow => ({
+        ...option, key: option.cardCreditId, frequency, availability: option.availability ?? "unknown",
+      }));
+      renderCreditRows([...(response.itemizedCredits ?? []), ...options]);
+      if (response.itemizedCredits === undefined) {
+        // Older servers omit savings tracked per order. Show only promotions
+        // actually reported by this DoorDash account, never inferred limits.
+        const checkedSources = new Set(snapshot.checks.filter((check) => check.status === "ok").map((check) => check.source));
+        const promos = snapshot.campaigns.filter((campaign) =>
+          campaign.availability === "offered" && campaign.sources.some((source) => checkedSources.has(source)));
+        if (promos.length) {
+          const heading = document.createElement("h4");
+          heading.textContent = "Promos shown by DoorDash";
+          const list = document.createElement("ul");
+          list.className = "doordash-promos";
+          for (const promo of promos) {
+            const entry = document.createElement("li");
+            const name = document.createElement("strong");
+            name.textContent = promo.title;
+            entry.append(name);
+            const detail = promo.descriptions.find((text) => text !== promo.title);
+            if (detail) entry.append(document.createTextNode(" · " + detail));
+            list.append(entry);
+          }
+          creditRows.append(heading, list);
+        }
+        const note = document.createElement("p");
+        note.className = "doordash-credit-availability";
+        note.textContent = "Per-order savings aren’t available here. Check your credits in nextcard for the full breakdown.";
+        creditRows.append(note);
+      }
     } catch {
       if (currentRevision === revision && selectedCard === cardSelect.value)
         creditRows.textContent = "Could not load credit usage. Sync again.";
     } finally {
-      usageBusy(false);
+      if (currentRevision === revision) usageBusy(false);
     }
   }
   function render(data: DoorDashSnapshot) {
     header.setAttribute("aria-label", "Sync DoorDash");
     benefits.replaceChildren();
+    benefits.hidden = false;
     const assessment = assessDoorDashUsage(data);
-    const membership = document.createElement("p");
+    const membershipLabel = document.createElement("span");
+    membershipLabel.textContent = "DashPass membership";
+    const plan = document.createElement("strong");
     const membershipName =
       data.membership.find((label) => label.includes(" ")) ??
       data.membership[0]?.replace(/([a-z])([A-Z])/g, "$1 $2");
-    membership.textContent = membershipName
-      ? `${membershipName.replace(/\s+subscription\b/i, "")}${assessment.frequency ? ` · ${assessment.frequency}` : ""}`
-      : "Membership unknown";
-    benefits.append(membership);
-    creditRows.textContent = "Sync to load your credits.";
-    benefits.append(creditRows);
+    plan.textContent = membershipName ? membershipName.replace(/\s+subscription\b/i, "") : "Couldn’t identify this plan";
+    membership.replaceChildren(membershipLabel, plan);
+    if (assessment.frequency) {
+      const cadence = document.createElement("span");
+      cadence.textContent = assessment.frequency === "monthly" ? "Monthly credits" : "Quarterly credits";
+      membership.append(cadence);
+    }
+    const heading = document.createElement("h3");
+    heading.textContent = "DoorDash credits";
+    creditRows.textContent = "Select Sync again to see current credits.";
+    benefits.append(heading, creditRows);
   }
   select.addEventListener("change", () => {
     revision++;
@@ -487,14 +695,17 @@ export function mountDoorDashProvider() {
       if (!response.ok) throw new Error(response.error);
       snapshot = response.snapshot;
       render(snapshot);
+      let noBenefitsFound = false;
       try {
         const expected = doorDashExpectedCreditsReplySchema.parse(await chrome.runtime.sendMessage({ type: "DOORDASH_BENEFITS" }));
         if (currentRevision !== revision) return;
         if (!expected.ok) throw new Error(expected.error);
+        noBenefitsFound = expected.benefits.length === 0;
         renderCreditRows(expected.benefits);
       } catch (error) {
         if (currentRevision === revision) creditRows.textContent = error instanceof Error && !(error instanceof z.ZodError) ? error.message : "Could not load your credits. Try syncing again.";
       }
+      if (currentRevision !== revision) return;
       synced.textContent = "Loading cards…";
       status.textContent = `Checked ${new Date(snapshot.checkedAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}. Loading your nextcard cards…`;
       try {
@@ -503,6 +714,12 @@ export function mountDoorDashProvider() {
         );
         if (currentRevision !== revision) return;
         if (!cards.ok) throw new Error(cards.error);
+        const picker = availableProfilePicker();
+        if (!cards.connectedUserCardId && picker) {
+          const previous = await previouslySyncedMember(snapshot.accountKey, picker.value);
+          if (currentRevision !== revision) return;
+          if (previous && offerPreviousProfile(previous)) return;
+        }
         const placeholder = document.createElement("option");
         placeholder.value = "";
         placeholder.textContent = "Choose your card";
@@ -544,13 +761,24 @@ export function mountDoorDashProvider() {
           save.disabled = false;
         }
         saveBox.hidden = false;
-        cardSelect.hidden = cards.cards.length === 0;
+        cardSelect.hidden = matchingCards.length === 0;
         cardLabel.hidden = cardSelect.hidden;
-        save.hidden = cardSelect.hidden;
+        save.hidden = matchingCards.length === 0;
         manageCards.textContent = cards.cards.length ? "Manage cards" : "Add a card";
-        if (usageEntry) usageEntry.hidden = matchingCards.length === 0;
-        status.textContent = cards.cards.length ? "Choose your linked card." : "Add a card to connect DoorDash.";
+        switchProfile.hidden = !picker || !!linkedCardToSync;
+        if (!matchingCards.length) {
+          benefits.hidden = noBenefitsFound;
+          status.dataset.state = "unmatched";
+          status.textContent = cards.cards.length
+            ? "No matching card in this profile. Check the account open in DoorDash, then try again."
+            : "Add a card to this profile to connect DoorDash.";
+        } else {
+          status.textContent = picker && !linkedCardToSync
+            ? `Choose the card linked to DoorDash for ${picker.selectedOptions[0]?.label ?? "this profile"}.`
+            : "Choose your linked card.";
+        }
       } catch (error) {
+        if (currentRevision !== revision) return;
         status.textContent = `DoorDash was checked, but saving is unavailable. ${error instanceof Error ? error.message : "Retry the check."}`;
       }
     } catch (error) {
@@ -560,20 +788,22 @@ export function mountDoorDashProvider() {
             ? error.message
             : "DoorDash check failed. Retry.";
     } finally {
-      clearSignInOverlay();
-      expand(true);
-      if (!snapshot) subtitle.textContent = "Chase credits";
-      busy = false;
-      check.disabled = false;
-      check.textContent = snapshot ? "Refresh" : "Connect";
-      select.disabled = false;
-      refresh.disabled = false;
-      panel.removeAttribute("aria-busy");
-      synced.textContent = snapshot ? "Checked just now" : "Sync failed. Try again.";
-      if (currentRevision === revision && !linkedCardToSync) revealResults();
+      if (currentRevision === revision) {
+        clearSignInOverlay();
+        if (!snapshot) subtitle.textContent = "Chase credits";
+        busy = false;
+        check.disabled = false;
+        check.textContent = snapshot ? "Check again" : "Connect";
+        select.disabled = false;
+        refresh.disabled = false;
+        panel.removeAttribute("aria-busy");
+        synced.textContent = linkedCardToSync ? "Saving to nextcard…" : snapshot ? "Checked just now" : "Sync failed. Try again.";
+        if (!linkedCardToSync) revealResults();
+      }
     }
+    if (currentRevision !== revision) return;
     updateCardMatch();
-    if (linkedCardToSync && currentRevision === revision && !save.disabled)
+    if (linkedCardToSync && !save.disabled)
       save.click();
   });
   function updateCardMatch() {
@@ -582,18 +812,24 @@ export function mountDoorDashProvider() {
     );
     mismatch.hidden = !differs;
     mismatch.textContent = differs
-      ? "This card’s product does not match your DoorDash membership. Update it in nextcard, then sync again."
+      ? "This card doesn’t match your DashPass plan. Update it in nextcard or choose the matching card."
       : "";
     save.disabled =
       busy || !cardSelect.value || !matchedCardIds.has(cardSelect.value);
-    if (usageEntry) usageEntry.disabled = save.disabled;
   }
   cardSelect.addEventListener("change", () => {
     usageBox.hidden = true;
     usageOptions = [];
-    if (usageEntry) usageEntry.hidden = false;
     updateCardMatch();
-    void refreshBenefitRows();
+    if (matchedCardIds.has(cardSelect.value)) {
+      status.textContent = "Save this connection to track credits in nextcard.";
+      void refreshBenefitRows();
+    } else if (snapshot) {
+      // A changed choice must not leave a different card’s usage or actions visible.
+      render(snapshot);
+      creditRows.textContent = "Choose a matching card to load its credits.";
+      if (matchedCardIds.size) status.textContent = "Choose your linked card.";
+    }
   });
   function usageBusy(value: boolean) {
     busy = value;
@@ -606,7 +842,6 @@ export function mountDoorDashProvider() {
     usageCount.disabled = value;
     confirmUsageButton.disabled = value;
     cancelUsage.disabled = value;
-    if (usageEntry) usageEntry.disabled = value;
     if (!value) updateCardMatch();
   }
   function renderUsageCount() {
@@ -646,14 +881,8 @@ export function mountDoorDashProvider() {
       if (currentRevision !== revision) return;
       if (!response.ok) throw new Error(response.error);
       usageBox.hidden = true;
-      saveBox.hidden = true;
       savedUsage = true;
-      subtitle.textContent =
-        cardSelect.selectedOptions[0]?.textContent ?? "Connected card";
-      synced.textContent = "Usage saved";
-      check.textContent = "Refresh";
-      status.textContent = "";
-      appendDashboardLink();
+      showConnected(cardSelect.selectedOptions[0]?.textContent ?? "Connected card", "Usage saved");
     } catch (error) {
       if (currentRevision === revision)
         status.textContent =
@@ -661,7 +890,7 @@ export function mountDoorDashProvider() {
             ? error.message
             : "Could not save usage. Try again.";
     } finally {
-      usageBusy(false);
+      if (currentRevision === revision) usageBusy(false);
     }
     if (savedUsage && currentRevision === revision) await refreshBenefitRows();
   }
@@ -709,7 +938,6 @@ export function mountDoorDashProvider() {
       usageBox.hidden = false;
       for (const button of creditRows.querySelectorAll("button")) button.hidden = true;
       save.hidden = true;
-      if (usageEntry) usageEntry.hidden = true;
       status.textContent = "Confirm total uses for this period.";
     } catch (error) {
       if (currentRevision === revision)
@@ -718,8 +946,10 @@ export function mountDoorDashProvider() {
             ? error.message
             : "Could not load credit. Try again.";
     } finally {
-      usageBusy(false);
-      renderUsageCount();
+      if (currentRevision === revision) {
+        usageBusy(false);
+        renderUsageCount();
+      }
     }
     if (single && currentRevision === revision) await confirmUsage(single, 1);
   }
@@ -736,7 +966,6 @@ export function mountDoorDashProvider() {
   });
   cancelUsage.addEventListener("click", () => {
     usageBox.hidden = true;
-    if (usageEntry) usageEntry.hidden = false;
     save.hidden = false;
     for (const button of creditRows.querySelectorAll("button")) button.hidden = false;
     status.textContent = "Usage unchanged.";
@@ -762,17 +991,25 @@ export function mountDoorDashProvider() {
         }),
       );
       if (currentRevision !== revision) return;
-      if (!response.ok) throw new Error(response.error);
+      if (!response.ok) {
+        if (response.code === "account_already_connected") {
+          status.dataset.state = "unmatched";
+          benefits.hidden = true;
+          switchProfile.hidden = !availableProfilePicker();
+          cardSelect.value = "";
+          matchedCardIds.clear();
+          cardLabel.hidden = cardSelect.hidden = save.hidden = true;
+          status.textContent = response.error;
+          synced.textContent = "Connection unchanged";
+          return;
+        }
+        throw new Error(response.error);
+      }
       snapshot = response.snapshot;
       savedConnection = true;
       render(snapshot);
-      saveBox.hidden = true;
-      subtitle.textContent =
-        cardSelect.selectedOptions[0]?.textContent ?? "Connected card";
-      synced.textContent = `Synced ${new Date(snapshot.checkedAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`;
-      check.textContent = "Refresh";
-      status.textContent = "Saved to nextcard.";
-      appendDashboardLink();
+      showConnected(cardSelect.selectedOptions[0]?.textContent ?? "Connected card", "Synced just now");
+      revealResults();
       try {
         const scopeKey = await currentScopeKey();
         if (currentRevision !== revision) return;
@@ -785,40 +1022,40 @@ export function mountDoorDashProvider() {
             },
           });
       } catch {
-        // The backend already acknowledged the save; this summary is optional.
+        // A saved connection does not depend on the local summary.
       }
-      expand(true);
     } catch (error) {
+      if (currentRevision !== revision) return;
+      synced.textContent = "Couldn’t save";
       status.textContent =
         error instanceof Error
           ? error.message
           : "Could not save. Check again and retry.";
       save.disabled = false;
     } finally {
-      busy = false;
-      check.disabled = false;
-      check.textContent = snapshot ? "Refresh" : "Connect";
-      refresh.disabled = false;
-      select.disabled = false;
-      cardSelect.disabled = false;
+      if (currentRevision === revision) {
+        busy = false;
+        check.disabled = false;
+        refresh.disabled = false;
+        select.disabled = false;
+        cardSelect.disabled = false;
+        if (!savedConnection) revealResults();
+      }
     }
-    if (savedConnection && currentRevision === revision) await refreshBenefitRows();
-    if (currentRevision === revision) revealResults();
+    if (savedConnection && currentRevision === revision) {
+      await refreshBenefitRows();
+    }
   });
   function resetConnection() {
     clearSignInOverlay();
-    header.setAttribute("aria-label", "Connect DoorDash");
     revision++;
     clearResult();
-    subtitle.textContent = "Chase credits";
-    synced.textContent = "";
+    usageBusy(false);
+    panel.removeAttribute("aria-busy");
     status.textContent = "";
-    check.textContent = "Connect";
     expand(false);
   }
-  document
-    .getElementById("householdMemberSelect")
-    ?.addEventListener("change", resetConnection);
+  profileSelect?.addEventListener("change", resetConnection);
   document
     .getElementById("userSignOutBtn")
     ?.addEventListener("click", resetConnection);

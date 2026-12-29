@@ -12,6 +12,8 @@ import {
   householdOperationScopesMatch,
 } from "../lib/household-context";
 
+import { isActiveOffer } from "../lib/offer-counts";
+
 interface OfferGroup {
   merchantName: string;
   offerValue: string | null;
@@ -28,10 +30,6 @@ let offerAlertGeneration = 0;
 
 function isScriptableUrl(url: string) {
   return url.startsWith("http://") || url.startsWith("https://");
-}
-
-function isActiveOffer(offer: CachedOffer, now = Date.now()) {
-  return !offer.expirationDate || new Date(offer.expirationDate).getTime() > now;
 }
 
 function currentAlertOffer(offer: CachedOffer, status: "enrolled" | "detected", now: number): CachedOffer {

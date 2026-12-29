@@ -1,4 +1,5 @@
 import { beforeEach, expect, it, vi } from "vitest";
+import type { TravelSyncState } from "../../lib/types";
 import { createMessageRouter } from "./message-router";
 import { createRuntimeStateStore } from "./runtime-state";
 import { createOfferOperationStore } from "../offer-operation-store";
@@ -17,7 +18,7 @@ beforeEach(() => {
   });
 });
 
-function setup() {
+function setup(travel?: TravelSyncState) {
   const unused = async () => { throw new Error("Unexpected unrelated handler"); };
   const store = createOfferOperationStore();
   const stateStore = createRuntimeStateStore();
@@ -29,7 +30,9 @@ function setup() {
     recordConsent: unused, pushToNextCard: unused, archiveRewardsAccount: unused, deleteFromNextCard: unused,
     offerOperations: store,
     offerCoordinator: createOfferOperationCoordinator(store, async () => null, async () => true),
-    travelSyncCoordinator: { start: unused, getStatus: unused, cancel: unused, resetResult: unused },
+    travelSyncCoordinator: {
+      start: unused, getStatus: travel ? async () => travel : unused, cancel: unused, resetResult: unused,
+    },
   });
   const request = (sender: chrome.runtime.MessageSender) => new Promise<unknown>(resolve => router({
     type: "CITI_OFFERS_FETCH", method: "GET",
@@ -71,6 +74,31 @@ it("scopes the waiting banner to its Citi offer run and releases it after review
   expect(await readStatus({ tab })).toEqual({ status: "idle" });
   await store.cancel(runId, true);
   expect(await readStatus({ tab })).toEqual({ status: "idle" });
+});
+
+it("leaves install-guide presence requests for the visible panel to answer", () => {
+  const { router } = setup();
+  const respond = vi.fn();
+  expect(router({ type: "IS_SETUP_PANEL_OPEN" }, { tab }, respond)).toBe(false);
+  expect(respond).not.toHaveBeenCalled();
+});
+
+it("suppresses the page prompt only for a live acknowledgement in the same window", async () => {
+  const { router, store } = setup();
+  const run = (await store.start("chase")).state.runId;
+  await store.patch(run, { phase: "checking", ownedTabId: 42 });
+  const sendMessage = vi.fn(async (request: { windowId: number }) => request.windowId === 1);
+  vi.stubGlobal("chrome", { ...chrome, runtime: { sendMessage } });
+  const request = (windowId: number) => new Promise<unknown>(resolve =>
+    router({ type: "GET_PAGE_OVERLAY_STATUS" }, { tab: { ...tab, windowId } }, resolve));
+  expect(await request(1)).toEqual({ status: "idle" });
+  expect(sendMessage).toHaveBeenCalledWith({
+    type: "IS_SIDEBAR_GUIDING", windowId: 1, provider: "chase", kind: "offers", operationId: run,
+  });
+  expect(await request(2)).toMatchObject({ status: "extracting", operationId: run });
+  sendMessage.mockRejectedValueOnce(new Error("Panel closed"));
+  expect(await request(1)).toMatchObject({ status: "extracting", operationId: run });
+  expect(await request(1)).toEqual({ status: "idle" });
 });
 
 it.each(providerIds)("binds the %s rewards banner and cancellation to the current tab and attempt", async provider => {
@@ -128,4 +156,29 @@ it("updates only existing Citi review copy when background detail sync finishes"
   expect(run?.phase).toBe("ready_to_add");
   expect(run?.cards[0].offers).toEqual([{ ...offer, details: "Description", terms: "Verified terms" }]);
   expect(run?.cards[1].offers).toEqual([offer]);
+});
+
+it("allows skipping only the current travel step and never interrupts confirmation or saving", async () => {
+  const startedAt = "2026-09-30T00:00:00.000Z";
+  const { router, stateStore, cancelRun } = setup({
+    status: "running", providerIds: ["aa", "delta"], currentProviderId: "aa",
+    startedAt, updatedAt: startedAt, processedCount: 0, failedCount: 0,
+  });
+  const skip = (provider = "aa", started = startedAt) => new Promise(resolve => router({
+    type: "SKIP_TRAVEL_SYNC_STEP", provider, startedAt: started,
+  }, {}, resolve));
+  await stateStore.updateProvider("aa", { status: "waiting_for_login" });
+  expect(await skip()).toEqual({ ok: false });
+  stateStore.beginSyncRun("aa");
+  expect(await skip("aa", "another-batch")).toEqual({ ok: false });
+  expect(await skip("delta")).toEqual({ ok: false });
+  await stateStore.updateProvider("aa", { status: "awaiting_confirmation" });
+  expect(await skip()).toEqual({ ok: false });
+  await stateStore.updateProvider("aa", { status: "extracting", progressMessage: "Saving to nextcard..." });
+  expect(await skip()).toEqual({ ok: false });
+  expect(cancelRun).not.toHaveBeenCalled();
+  await stateStore.updateProvider("aa", { status: "extracting", progressMessage: "Reading miles" });
+  expect(await skip()).toEqual({ ok: true });
+  expect(cancelRun).toHaveBeenCalledWith("aa");
+  expect(cancelRun).toHaveBeenCalledTimes(1);
 });

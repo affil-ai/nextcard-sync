@@ -1,3 +1,4 @@
+import { extractCardSuffixDigits, extractLastFourDigits } from "../lib/card-digits";
 import { readReviewOffers, type ReviewOffer } from "../lib/offer-selection";
 import {
   type OfferIssuer,
@@ -64,12 +65,6 @@ function safeText(value: unknown, fallback: string, maxLength = 80) {
   return normalized.slice(0, maxLength) || fallback;
 }
 
-function safeLastFour(value: unknown) {
-  if (typeof value !== "string") return null;
-  const digits = value.replace(/\D/g, "");
-  return digits.length >= 4 ? digits.slice(-4) : null;
-}
-
 function tabMatchesIssuer(url: string | undefined, issuer: OfferIssuer, allowLogin = false) {
   if (!url) return false;
   try {
@@ -79,6 +74,11 @@ function tabMatchesIssuer(url: string | undefined, issuer: OfferIssuer, allowLog
   } catch {
     return false;
   }
+}
+
+function isIssuerTab(tab: chrome.tabs.Tab, issuer: OfferIssuer, allowLogin = false) {
+  return tabMatchesIssuer(tab.url, issuer, allowLogin)
+    && (!tab.pendingUrl || tabMatchesIssuer(tab.pendingUrl, issuer, allowLogin));
 }
 
 function sendTabMessage(tabId: number, message: Record<string, unknown>) {
@@ -156,7 +156,9 @@ function normalizeDiscoveryCards(
     return [{
       key: rawKey.slice(0, 160),
       name: safeText(card.name, `${issuer} card ${index + 1}`),
-      lastDigits: safeLastFour(card.lastDigits),
+      lastDigits: typeof card.lastDigits !== "string" ? null : issuer === "amex"
+        ? extractCardSuffixDigits(card.lastDigits)
+        : extractLastFourDigits(card.lastDigits),
       availableCount:
         typeof count === "number" && Number.isFinite(count) && count >= 0
           ? Math.floor(count)
@@ -189,13 +191,15 @@ export function createOfferOperationCoordinator(
     return householdOperationScopesMatch(scope, currentScope);
   }
 
-  async function discover(issuer: OfferIssuer, runId: string, tabId: number) {
+  async function discover(issuer: OfferIssuer, runId: string, tabId: number, alreadyLoaded = false) {
     if (runningDiscoveries.has(runId)) return;
     runningDiscoveries.add(runId);
     try {
     const config = ISSUER_CONFIG[issuer];
-    await waitForTabComplete(tabId);
-    await delay(1_500);
+    if (!alreadyLoaded) {
+      await waitForTabComplete(tabId);
+      await delay(1_500);
+    }
 
     // All issuers need time for sign-in and MFA; discovery must not expire
     // before the user can finish the login flow.
@@ -282,7 +286,7 @@ export function createOfferOperationCoordinator(
       active
       && !await operationScopeIsCurrent(active.scope)
     ) {
-      await store.clearAccountState();
+      await clearAccountState();
       return;
     }
     if (
@@ -304,9 +308,9 @@ export function createOfferOperationCoordinator(
       if (!scope && getCurrentScope && !await isLegacyScopeCurrent?.()) {
         return { ok: false as const, error: "account_scope_unavailable" };
       }
-      // Reuse only the tab we opened for this profile's previous Citi check.
-      // An arbitrary Citi tab may belong to a different signed-in account.
-      const previous = issuer === "citi" ? (await store.getSnapshot()).history.citi : undefined;
+      // Only reuse our own tab for the same issuer and wallet. Never borrow a
+      // member's banking tab: it could be a different login, and Cancel closes ours.
+      const previous = (await store.getSnapshot()).history[issuer];
       const result = await store.start(issuer, scope);
       if (!result.ok) return result;
       try {
@@ -316,19 +320,24 @@ export function createOfferOperationCoordinator(
         const previousTab = sameScope && previous.ownedTabId != null
           ? await chrome.tabs.get(previous.ownedTabId).catch(() => null)
           : null;
-        let tab = previousTab && previousTab.id != null && tabMatchesIssuer(previousTab.url, issuer, true)
+        let tab = previousTab && previousTab.id != null
+          && isIssuerTab(previousTab, issuer, true)
           ? await chrome.tabs.update(previousTab.id, { active: true }).catch(() => null)
           : null;
+        // Only a previously checked Chase tab can skip the initial hydration
+        // delay. Fresh tabs, redirects and other banks keep their login flow.
+        const ready = issuer === "chase" && tab != null && tab.status === "complete"
+          && !tab.discarded && !tab.pendingUrl && isIssuerTab(tab, issuer);
         if (!tab) tab = await chrome.tabs.create({
           url: ISSUER_CONFIG[issuer].url,
           active: true,
         });
         if (tab.id == null) throw new Error("Issuer tab did not open");
         await store.patch(result.state.runId, {
-          phase: "waiting_for_login",
+          phase: ready ? "checking" : "waiting_for_login",
           ownedTabId: tab.id,
         });
-        void discover(issuer, result.state.runId, tab.id);
+        void discover(issuer, result.state.runId, tab.id, ready);
         return {
           ok: true as const,
           state: (await store.getSnapshot()).active ?? result.state,
@@ -369,7 +378,7 @@ export function createOfferOperationCoordinator(
         return { ok: false as const, error: "stale_offer_operation" };
       }
       const tab = await chrome.tabs.get(active.ownedTabId).catch(() => null);
-      if (!tab || !tabMatchesIssuer(tab.url, active.issuer)) {
+      if (!tab || !isIssuerTab(tab, active.issuer)) {
         return { ok: false as const, error: "issuer_session_unavailable" };
       }
       const selectedKey = selectedCardKeys[0];
@@ -481,15 +490,19 @@ export function createOfferOperationCoordinator(
       ) {
         return { ok: false as const, error: "run_not_refreshable" };
       }
+      if (!await operationScopeIsCurrent(active.scope)) {
+        return { ok: false as const, error: "stale_offer_operation" };
+      }
       const tab = await chrome.tabs.get(active.ownedTabId).catch(() => null);
-      if (!tab || !tabMatchesIssuer(tab.url, active.issuer)) {
+      if (!tab || !isIssuerTab(tab, active.issuer)) {
         return { ok: false as const, error: "issuer_session_unavailable" };
       }
       await store.patch(runId, {
         phase: "checking",
         error: null,
       });
-      void discover(active.issuer, runId, active.ownedTabId);
+      void discover(active.issuer, runId, active.ownedTabId,
+        active.issuer === "chase" && tab.status === "complete" && !tab.discarded && !tab.pendingUrl);
       return {
         ok: true as const,
         state: (await store.getSnapshot()).active,
@@ -512,22 +525,24 @@ export function createOfferOperationCoordinator(
         return (await store.getSnapshot()).active;
       }
     }
-    return store.cancel(active.runId, true);
+    const tab = active.ownedTabId == null ? null : await chrome.tabs.get(active.ownedTabId).catch(() => null);
+    return store.cancel(active.runId, Boolean(tab && isIssuerTab(tab, active.issuer, true)));
   }
 
   async function clearAccountState() {
-    const snapshot = await store.getSnapshot();
-    const active = snapshot.active;
-    if (active?.phase === "adding" && active.ownedTabId != null) {
-      const stopMessage = ISSUER_CONFIG[active.issuer].stopMessage;
-      if (stopMessage) {
-        void sendTabMessage(active.ownedTabId, {
-          type: stopMessage,
-          runId: active.runId,
-        }).catch(() => undefined);
-      }
+    const active = await store.clearAccountState();
+    if (!active || active.ownedTabId == null) return;
+    // The user may have navigated our former issuer tab somewhere else.
+    const tab = await chrome.tabs.get(active.ownedTabId).catch(() => null);
+    if (!tab || !isIssuerTab(tab, active.issuer, true)) return;
+    const stopMessage = ISSUER_CONFIG[active.issuer].stopMessage;
+    if (active.phase === "adding" && stopMessage) {
+      void sendTabMessage(active.ownedTabId, {
+        type: stopMessage,
+        runId: active.runId,
+      }).catch(() => undefined);
     }
-    await store.clearAccountState();
+    void chrome.tabs.remove(active.ownedTabId).catch(() => {});
   }
 
   return {

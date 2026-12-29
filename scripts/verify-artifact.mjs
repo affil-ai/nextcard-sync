@@ -12,6 +12,12 @@ if (pkg.version !== source.version || built.version !== source.version) {
     "Package, source manifest, and built manifest versions must match. Rebuild this checkout.",
   );
 }
+if (built.name !== source.name || built.short_name !== source.short_name || built.version_name) {
+  throw new Error("Release branding must match the stable manifest.");
+}
+if (!readFileSync("dist/src/updates/index.html", "utf8").includes(`<summary>v${built.version}</summary>`)) {
+  throw new Error("Release notes are missing for the built version.");
+}
 if (!existsSync(resolve("dist", built.background.service_worker))) {
   throw new Error("The built service worker is missing.");
 }
@@ -19,6 +25,9 @@ if (!existsSync(resolve("dist/src/welcome/index.html"))) {
   throw new Error(
     "The installation welcome page is missing from the release artifact.",
   );
+}
+if (!existsSync(resolve("dist/src/updates/index.html"))) {
+  throw new Error("The release notes page is missing from the extension.");
 }
 const locationScript = built.content_scripts.find(
   (script) =>

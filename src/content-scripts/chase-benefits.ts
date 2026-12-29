@@ -12,7 +12,7 @@
 
 import type { ChaseBenefit } from "../lib/types";
 import { createContentScriptRunControl } from "../lib/content-script-run-control";
-import { showOverlay, updateOverlay, updateOverlayProgress } from "../lib/overlay";
+import { updateOverlayProgress } from "../lib/overlay";
 
 const runControl = createContentScriptRunControl("chase");
 function textOf(el: Element | null): string {
@@ -317,7 +317,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message.type === "UPDATE_OVERLAY_PROGRESS") {
-    updateOverlay("extracting", "chase");
     updateOverlayProgress(message.message);
     sendResponse({ ok: true });
     return true;
@@ -332,19 +331,4 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse({ ok: true });
   }
   return true;
-});
-
-chrome.runtime.sendMessage({ type: "GET_PROVIDER_STATUS", provider: "chase" }, (response) => {
-  const status = response?.status;
-
-  // Benefits pages load during normal browsing too, so only show the overlay
-  // when the background worker says an explicit Chase sync is actually active.
-  if (status === "waiting_for_login" || status === "detecting_login") {
-    showOverlay("waiting_for_login", "chase");
-  } else if (status === "extracting") {
-    showOverlay("extracting", "chase");
-    if (typeof response?.progressMessage === "string") {
-      updateOverlayProgress(response.progressMessage);
-    }
-  }
 });

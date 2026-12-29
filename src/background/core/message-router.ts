@@ -1,4 +1,6 @@
+import { readChaseBonusResult, type ChaseBonusResult } from "../../contracts/chase-bonus";
 import type { PageOverlayOperation } from "../../lib/overlay";
+import { canSkipTravelStep } from "../../lib/travel-sync";
 import { WELCOME_PAGE_PATH } from "../../lib/welcome";
 import { readOfferSelection, readReviewOffers } from "../../lib/offer-selection";
 import { getCachedAmexOfferIds } from "../../lib/sync-offers-to-nextcard";
@@ -8,7 +10,7 @@ import type {
   ProviderId,
   TravelSyncState,
 } from "../../lib/types";
-import { parseHouseholdOperationScope, type HouseholdOperationScope } from "../../lib/household-context";
+import { parseHouseholdOperationScope, type HouseholdConfirmationRequest, type HouseholdOperationScope } from "../../lib/household-context";
 import {
   isOfferIssuer,
   type OfferIssuer,
@@ -254,6 +256,22 @@ function isSyncStartInProgress(status: string) {
   );
 }
 
+// The dashboard can prefill a search for a single confirmed activation.
+// Never infer the merchant from a checked box or an attempted request.
+function confirmedMerchant(message: Record<string, unknown>): string | null {
+  if (message.added !== 1) return null;
+  const groups: unknown[] = Array.isArray(message.enrolledByCard) ? message.enrolledByCard : [message];
+  let merchant: string | null = null;
+  for (const group of groups) {
+    if (!group || typeof group !== "object" || !("enrolledOffers" in group) || !Array.isArray(group.enrolledOffers)) return null;
+    for (const offer of group.enrolledOffers) {
+      if (merchant || !offer || typeof offer.merchantName !== "string" || !offer.merchantName.trim()) return null;
+      merchant = offer.merchantName.trim();
+    }
+  }
+  return merchant;
+}
+
 export function createMessageRouter(options: {
   providerRegistry: Record<ProviderId, ProviderDefinition>;
   stateStore: RuntimeStateStore;
@@ -267,8 +285,8 @@ export function createMessageRouter(options: {
   archiveRewardsAccount: (accountId: string, expectedScope: HouseholdOperationScope | null) => Promise<{ ok: boolean; error?: string }>;
   deleteFromNextCard: (providerId: ProviderId, expectedScope?: HouseholdOperationScope) => Promise<{ ok: boolean; error?: string }>;
   prepareSyncTarget?: (providerId: ProviderId, expectedScope?: HouseholdOperationScope) => Promise<boolean>;
-  confirmHouseholdSync?: (correction?: { operationId: string }) => Promise<{ ok: boolean; error?: string }>;
-  cancelHouseholdSyncConfirmation?: () => Promise<{ ok: boolean }>;
+  confirmHouseholdSync?: (request: HouseholdConfirmationRequest) => Promise<{ ok: boolean; error?: string }>;
+  cancelHouseholdSyncConfirmation?: (operationId: string) => Promise<{ ok: boolean }>;
   switchHouseholdMember?: (memberId: string) => Promise<{ ok: boolean; error?: string }>;
   getHouseholdState?: () => Promise<unknown>;
   isProviderLocked?: (providerId: ProviderId) => Promise<boolean>;
@@ -277,6 +295,8 @@ export function createMessageRouter(options: {
   openUpgrade?: () => Promise<void>;
   canWriteOffers?: () => Promise<boolean>;
   retryOfferSaves?: () => Promise<OfferSaveRetryResult>;
+  refreshOfferCache?: () => Promise<void>;
+  getActiveOfferCounts?: (expected: HouseholdOperationScope | null, refresh: boolean) => Promise<import("../../lib/offer-counts").OfferCounts | null>;
   getBofaPageOverlay?: (tabId: number) => Promise<PageOverlayOperation | null>;
   cancelBofaPageOverlay?: (tabId: number, operationId: string) => Promise<boolean>;
   offerOperations: OfferOperationStore;
@@ -288,9 +308,9 @@ export function createMessageRouter(options: {
     | { ok: false; error: string }
   >;
   travelSyncCoordinator: {
-    start: (providerIds: ProviderId[]) => Promise<TravelSyncState>;
+    start: (providerIds: ProviderId[], expectedScope?: HouseholdOperationScope | null) => Promise<TravelSyncState>;
     getStatus: () => Promise<TravelSyncState>;
-    cancel: () => Promise<TravelSyncState>;
+    cancel: (startedAt?: string | null) => Promise<TravelSyncState>;
     resetResult: () => Promise<TravelSyncState>;
   };
   syncEnrolledOffers?: (
@@ -312,34 +332,51 @@ export function createMessageRouter(options: {
   ) {
     const run = await options.offerOperations.getRun(issuer, runId);
     if (!run) return "failed";
+    // Discovery and enrollment share a run ID. Several cards can still be
+    // sending detected offers when the member finishes one activation.
+    // Check ownership at mutation time, including on a late rejection.
+    function reportDiscovery(status: OfferSaveStatus, error?: string) {
+      return options.offerOperations.patch(runId, (current) => {
+        if (current.selectedCardKeys.length || current.phase === "adding" || current.added > 0) return null;
+        const outcome = mergeOfferSaveStatus(current.saveStatus, status);
+        return {
+          saveStatus: outcome === "saved" && pendingDetectedSaves.has(runId) ? "saving" : outcome,
+          ...(error ? { saveError: error } : {}),
+        };
+      });
+    }
     pendingDetectedSaves.set(runId, (pendingDetectedSaves.get(runId) ?? 0) + 1);
-    await options.offerOperations.patch(runId, {
-      saveStatus: mergeOfferSaveStatus(run.saveStatus, "saving"),
-    });
     let saveStatus: OfferSaveStatus = "saved";
+    let saveError: string | undefined;
     try {
+      await reportDiscovery("saving");
       const result = await options.syncDetectedOffers?.(issuer, message);
       if (result === "queued_for_retry" || result === "failed") saveStatus = result;
     } catch (error) {
       saveStatus = "failed";
-      await options.offerOperations.patch(runId, {
-        saveError:
-          error instanceof Error
-            ? error.message
-            : "Couldn’t save detected offers to nextcard.",
-      });
+      saveError = error instanceof Error ? error.message : "Couldn’t save detected offers to nextcard.";
+    } finally {
+      const pending = (pendingDetectedSaves.get(runId) ?? 1) - 1;
+      if (pending > 0) pendingDetectedSaves.set(runId, pending);
+      else pendingDetectedSaves.delete(runId);
     }
-    const pending = Math.max(0, (pendingDetectedSaves.get(runId) ?? 1) - 1);
-    if (pending > 0) pendingDetectedSaves.set(runId, pending);
-    else pendingDetectedSaves.delete(runId);
-    const current = await options.offerOperations.getRun(issuer, runId);
-    if (current) {
-      const outcome = mergeOfferSaveStatus(current.saveStatus, saveStatus);
-      await options.offerOperations.patch(runId, {
-        saveStatus: outcome === "saved" && pending > 0 ? "saving" : outcome,
-      });
-    }
+    await reportDiscovery(saveStatus, saveError);
     return saveStatus;
+  }
+
+  async function sidebarGuidesOperation(windowId: number, operation: PageOverlayOperation) {
+    try {
+      const reply: unknown = await chrome.runtime.sendMessage({
+        type: "IS_SIDEBAR_GUIDING",
+        windowId,
+        kind: operation.kind,
+        provider: operation.provider,
+        operationId: operation.operationId,
+      });
+      return reply === true;
+    } catch {
+      return false;
+    }
   }
 
   async function getPageOverlayOperation(tabId: number): Promise<PageOverlayOperation | null> {
@@ -457,8 +494,10 @@ export function createMessageRouter(options: {
             if (await options.isProviderLocked?.(providerId)) continue;
             eligible.push(providerId);
           }
-          const state = await options.travelSyncCoordinator.start(eligible);
-          sendResponse({ ok: eligible.length > 0, state });
+          const expectedScope = message.expectedScope === null ? null : parseHouseholdOperationScope(message.expectedScope);
+          if (message.expectedScope != null && !expectedScope) throw new Error("household_scope_changed");
+          const state = await options.travelSyncCoordinator.start(eligible, expectedScope);
+          sendResponse({ ok: eligible.length > 0 && state.status === "running", state });
         })().catch((error) => {
           sendResponse({
             ok: false,
@@ -475,9 +514,27 @@ export function createMessageRouter(options: {
         return true;
       }
 
+      case "SKIP_TRAVEL_SYNC_STEP": {
+        void (async () => {
+          const current = await options.travelSyncCoordinator.getStatus();
+          const provider = current.currentProviderId;
+          if (current.status !== "running" || !provider || provider !== message.provider
+              || !current.startedAt || current.startedAt !== message.startedAt
+              || !options.stateStore.getRun(provider)
+              || !canSkipTravelStep(options.stateStore.states[provider])) {
+            sendResponse({ ok: false });
+            return;
+          }
+          await options.cancelRun(provider);
+          sendResponse({ ok: true });
+        })().catch(() => sendResponse({ ok: false }));
+        return true;
+      }
+
       case "CANCEL_TRAVEL_SYNC": {
-        void options.travelSyncCoordinator.cancel()
-          .then((state) => sendResponse({ ok: true, state }))
+        const startedAt = typeof message.startedAt === "string" ? message.startedAt : null;
+        void options.travelSyncCoordinator.cancel(startedAt)
+          .then((state) => sendResponse({ ok: state.status !== "running", state }))
           .catch((error) => sendResponse({
             ok: false,
             error: error instanceof Error ? error.message : "Failed to cancel travel sync",
@@ -500,6 +557,11 @@ export function createMessageRouter(options: {
         sendResponse(null);
         return true;
 
+      // The welcome tab addresses its own sidebar. Do not win the reply race.
+      case "IS_SETUP_PANEL_OPEN":
+      case "SETUP_PIN_CUE":
+        return false;
+
       case "GET_PAGE_OVERLAY_STATUS":
       case "CANCEL_PAGE_OVERLAY_OPERATION":
         void (async () => {
@@ -509,6 +571,12 @@ export function createMessageRouter(options: {
             || (operation.operationId === message.operationId && operation.provider === message.provider
               && operation.kind === message.kind));
           if (message.type === "GET_PAGE_OVERLAY_STATUS") {
+            // Only the open panel in the sender's window can acknowledge this
+            // operation. A closed or unavailable panel keeps the page fallback.
+            if (matches && sender.tab && await sidebarGuidesOperation(sender.tab.windowId, operation)) {
+              sendResponse({ status: "idle" });
+              return;
+            }
             sendResponse(matches ? operation : { status: "idle" });
             return;
           }
@@ -537,6 +605,18 @@ export function createMessageRouter(options: {
           .then(() => options.offerOperations.getSnapshot())
           .then((snapshot) => sendResponse(snapshot));
         return true;
+
+      case "GET_ACTIVE_OFFER_COUNTS": {
+        const expected = message.expectedScope === null ? null : parseHouseholdOperationScope(message.expectedScope);
+        if (expected === undefined || !options.getActiveOfferCounts || sender.id !== chrome.runtime.id
+          || sender.url !== chrome.runtime.getURL("src/popup/popup.html")) {
+          sendResponse(null);
+          return true;
+        }
+        void options.getActiveOfferCounts(expected, message.refresh === true)
+          .then(sendResponse, () => sendResponse(null));
+        return true;
+      }
 
       case "GET_OFFER_ACTIVATION_USAGE":
         void Promise.all([
@@ -926,12 +1006,15 @@ export function createMessageRouter(options: {
           sendResponse({ ok: false, error: "household_sync_unavailable" });
           return true;
         }
-        if (message.correctProfile === true && typeof message.operationId !== "string") {
+        if (typeof message.operationId !== "string" || !message.operationId) {
           sendResponse({ ok: false, error: "confirmation_not_found" });
           return true;
         }
-        void options.confirmHouseholdSync(message.correctProfile === true && typeof message.operationId === "string"
-          ? { operationId: message.operationId } : undefined)
+        void options.confirmHouseholdSync({
+          operationId: message.operationId,
+          correctProfile: message.correctProfile === true,
+          manualConversionRequired: message.manualConversionRequired === true,
+        })
           .then(sendResponse)
           .catch((error) => sendResponse({
             ok: false,
@@ -944,7 +1027,11 @@ export function createMessageRouter(options: {
           sendResponse({ ok: false, error: "household_sync_unavailable" });
           return true;
         }
-        void options.cancelHouseholdSyncConfirmation()
+        if (typeof message.operationId !== "string" || !message.operationId) {
+          sendResponse({ ok: false, error: "confirmation_not_found" });
+          return true;
+        }
+        void options.cancelHouseholdSyncConfirmation(message.operationId)
           .then(sendResponse)
           .catch((error) => sendResponse({
             ok: false,
@@ -1491,6 +1578,8 @@ export function createMessageRouter(options: {
             + (typeof message.unverified === "number" ? message.unverified : 0);
           const total = typeof message.total === "number" ? message.total : active.total;
           await options.offerOperations.patchActiveRun("amex", runId, {
+            activationRecordedAt: hasOffersToSave ? new Date().toISOString() : undefined,
+            activatedMerchant: confirmedMerchant(message),
             phase: message.cancelled === true ? "cancelled" : message.sessionExpired === true || (typeof message.lastError === "string" && message.added === 0)
               ? "failed" : "completed",
             added: typeof message.added === "number" ? Math.max(0, message.added) : 0,
@@ -1558,8 +1647,6 @@ export function createMessageRouter(options: {
             saveStatus: syncError ? "failed" : completionSaveStatus,
             saveError: syncError,
           });
-          await options.offerOperations.continueAfterEnrollmentCompletion(runId);
-          void options.offerCoordinator.resume();
           sendResponse({ ok: true });
         })();
         return true;
@@ -1612,6 +1699,8 @@ export function createMessageRouter(options: {
             : Array.isArray(message.enrolledOffers) && message.enrolledOffers.length > 0;
           if (runId) {
             await options.offerOperations.patchActiveRun("chase", runId, {
+              activationRecordedAt: hasOffersToSave ? new Date().toISOString() : undefined,
+              activatedMerchant: confirmedMerchant(message),
               phase: typeof message.error === "string" ? "failed" : message.cancelled === true ? "cancelled" : "completed",
               error: typeof message.error === "string" ? message.error
                 : typeof message.verificationError === "string" ? message.verificationError : null,
@@ -1671,10 +1760,11 @@ export function createMessageRouter(options: {
           }
           if (runId) {
             await options.offerOperations.patch(runId, { saveStatus, saveError });
-            await options.offerOperations.continueAfterEnrollmentCompletion(runId);
-            void options.offerCoordinator.resume();
           }
           sendResponse({ ok: true, saveStatus });
+          if (hasOffersToSave && saveStatus === "saved") {
+            void options.refreshOfferCache?.().catch(() => {});
+          }
         })();
         return true;
 
@@ -1787,6 +1877,8 @@ export function createMessageRouter(options: {
             : Array.isArray(message.enrolledOffers) && message.enrolledOffers.length > 0;
           if (runId) {
             await options.offerOperations.patchActiveRun("citi", runId, {
+              activationRecordedAt: hasOffersToSave ? new Date().toISOString() : undefined,
+              activatedMerchant: confirmedMerchant(message),
               phase: typeof message.error === "string" ? "failed" : message.cancelled === true ? "cancelled" : "completed",
               error: typeof message.error === "string" ? message.error : null,
               added: typeof message.added === "number" ? Math.max(0, message.added) : 0,
@@ -1843,8 +1935,6 @@ export function createMessageRouter(options: {
           }
           if (runId) {
             await options.offerOperations.patch(runId, { saveStatus, saveError });
-            await options.offerOperations.continueAfterEnrollmentCompletion(runId);
-            void options.offerCoordinator.resume();
           }
           sendResponse({ ok: true, saveStatus });
         })();
@@ -2021,7 +2111,7 @@ export function createMessageRouter(options: {
             const convexUrl = __CONVEX_SITE_URL__;
 
             // Enroll each card
-            const results: Array<{ cardLast4: string; success: boolean; error?: string }> = [];
+            const results: ChaseBonusResult[] = [];
 
             for (const cardLast4 of bonusCards) {
               try {
@@ -2042,14 +2132,9 @@ export function createMessageRouter(options: {
                   }),
                 });
 
-                const data = await resp.json();
-                results.push({
-                  cardLast4,
-                  success: resp.ok,
-                  error: resp.ok ? undefined : (data.error ?? "Failed"),
-                });
-              } catch (e) {
-                results.push({ cardLast4, success: false, error: String(e) });
+                results.push(readChaseBonusResult(cardLast4, resp.ok ? await resp.json() : null));
+              } catch {
+                results.push(readChaseBonusResult(cardLast4, null));
               }
             }
 

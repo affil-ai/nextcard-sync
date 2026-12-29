@@ -47,6 +47,8 @@ type Operation = {
 };
 
 class BofaRequestError extends Error {}
+class BofaOpeningCancelled extends Error {}
+class BofaActivationStopped extends Error {}
 // Only exhausted, identity-verified read failures may be skipped per offer.
 class BofaTemporaryReadError extends Error {}
 
@@ -59,7 +61,7 @@ const storedOperationSchema = z.object({
 
 export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolean>; canWriteOffers?: () => Promise<boolean> } = {}) {
   let operation: Operation | null = null;
-  let starting = false;
+  let openingRunId: string | null = null;
   let activating = false;
   let openingRevision = 0;
   let openingPage: { tabId: number; operationId: string; revision: number;
@@ -87,15 +89,16 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
       ? current === null && (await isLegacyHouseholdOperationMode())
       : current !== null && householdOperationScopesMatch(scope, current);
   }
+  function assertLive(op: Operation) {
+    if (op.cancelled || operation !== op || op.generation !== getAuthGeneration()) {
+      throw new Error("The operation stopped or the selected account changed. Check again.");
+    }
+  }
   async function requireCurrent(op: Operation) {
-    if (
-      op.cancelled ||
-      operation !== op ||
-      !(await scopeCurrent(op.scope, op.generation))
-    )
-      throw new Error(
-        "The operation stopped or the selected account changed. Check again.",
-      );
+    assertLive(op);
+    if (!(await scopeCurrent(op.scope, op.generation)))
+      throw new Error("The selected account changed. Check again.");
+    assertLive(op);
   }
   async function persist(op: Operation) {
     if (!(await scopeCurrent(op.scope, op.generation)) || operation !== op) return;
@@ -141,6 +144,12 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
         throw new BofaRequestError(
           "Your BofA portal tab closed or changed. Check again.",
         );
+      // This is the final boundary before a write. Once issued, finish its
+      // verification, save and usage accounting even if Stop arrives.
+      if (kind === "activate") {
+        await requireCurrent(op);
+        if (op.state.stopping) throw new BofaActivationStopped();
+      } else assertLive(op);
       const results = await chrome.scripting.executeScript({
         target: { tabId: op.tabId },
         world: "MAIN",
@@ -255,7 +264,7 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
       .parse(await response.json());
     if (result.saved !== batch.offers.length) throw new Error("save_failed");
   }
-  async function save(op: Operation, offers: PortalOffer[]) {
+  async function save(op: Operation, offers: PortalOffer[], capturedAt = new Date().toISOString()) {
     if (!offers.length) return;
     // Keep detailed terms below the Convex mutation argument size limit.
     if (new TextEncoder().encode(JSON.stringify(offers)).byteLength > 500000) {
@@ -264,13 +273,13 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
           "This offer has too much content to save. Review it on BofA.",
         );
       const middle = Math.ceil(offers.length / 2);
-      await save(op, offers.slice(0, middle));
-      await save(op, offers.slice(middle));
+      await save(op, offers.slice(0, middle), capturedAt);
+      await save(op, offers.slice(middle), capturedAt);
       return;
     }
     const batch: BofaPortalBatch = {
       issuerPortalId: op.portalId,
-      capturedAt: new Date().toISOString(),
+      capturedAt,
       offers,
     };
     const task = queue.then(async () => {
@@ -441,7 +450,10 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
       await pullOfferUrlCache(op.scope);
     } catch (error) {
       if (pendingSave) await pendingSave.catch(() => {});
-      op.state.phase = op.cancelled ? "cancelled" : "failed";
+      // Cancel already persisted the terminal state. An in-flight read or
+      // cooldown finishing later must not turn that action into an error.
+      if (op.cancelled || operation !== op) return;
+      op.state.phase = "failed";
       delete op.state.retryAt;
       op.state.error =
         error instanceof Error ? error.message : "Could not check BofA offers.";
@@ -451,7 +463,7 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
         op.state.reconnecting = true;
         await persist(op);
         try {
-          await start(true, op, op.autoRenewals + 1);
+          await start(true, op, op.autoRenewals + 1, op.state.runId);
         } catch (reconnectError) {
           op.state.reconnecting = false;
           if (!op.cancelled) op.state.error = reconnectError instanceof Error ? reconnectError.message : "Sign in to BofA to continue. Your progress is saved.";
@@ -460,16 +472,26 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
       }
     }
   }
-  async function start(reconnect = false, recovery?: Pick<Operation,"portalId" | "sessionExpiresAt"> | Operation, autoRenewals = 0) {
+  async function start(
+    reconnect = false,
+    recovery?: Pick<Operation, "portalId" | "sessionExpiresAt"> | Operation,
+    autoRenewals = 0,
+    runId: string = crypto.randomUUID(),
+  ) {
     if (
-      starting ||
+      openingRunId !== null || activating ||
       operation?.state.phase === "checking" ||
       operation?.state.phase === "activating"
     )
       throw new Error("A BofA operation is already running.");
-    starting = true;
+    openingRunId = runId;
     const revision = ++openingRevision;
-    const assertOpening = () => { if (revision !== openingRevision || (recovery && "cancelled" in recovery && (recovery.cancelled || recovery.generation !== getAuthGeneration()))) throw new Error("BofA check cancelled."); };
+    const assertOpening = () => {
+      if (revision !== openingRevision || (recovery && "cancelled" in recovery && recovery.cancelled))
+        throw new BofaOpeningCancelled("BofA check cancelled.");
+      if (recovery && "generation" in recovery && recovery.generation !== getAuthGeneration())
+        throw new Error("The selected account changed. Check again.");
+    };
     try {
       if (await options.isOtherBusy?.()) throw new Error("Finish or stop the current offer check first.");
       if (options.canWriteOffers && !await options.canWriteOffers()) throw new Error("Offers sync is unavailable for this profile.");
@@ -481,6 +503,7 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
       const tabs = await chrome.tabs.query({
         url: "https://deals.merchant-rewards.com/*",
       });
+      assertOpening();
       let tab = reconnect ? undefined : tabs.find((t) => t.active) ?? tabs[0];
       if (tab?.id === undefined) {
         assertOpening();
@@ -499,6 +522,7 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
                 active: true,
               })
             : await chrome.tabs.create({ url: dealsUrl, active: true });
+        assertOpening();
         if (opened?.id !== undefined) {
           openingPage = { tabId: opened.id, operationId: crypto.randomUUID(), revision, scope, generation };
           let redirectedAfterLogin = false;
@@ -532,6 +556,7 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
                   ),
               }).catch(() => []);
               if (signedIn[0]?.result === true) {
+                assertOpening();
                 redirectedAfterLogin = true;
                 await chrome.tabs.update(opened.id, {
                   url: dealsUrl,
@@ -559,8 +584,8 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
       if (failure.success) {
         if (!reconnect && /session.*(?:expired|unavailable)|not signed in/i.test(failure.data.error)) {
           assertOpening();
-          starting = false;
-          return await start(true, recovery, autoRenewals);
+          openingRunId = null;
+          return await start(true, recovery, autoRenewals, runId);
         }
         throw new BofaRequestError(failure.data.error);
       }
@@ -574,8 +599,8 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
         throw new Error("BofA did not renew the portal session. Sign in again to continue. Your progress is saved.");
       if (!reconnect && session.expiresAt !== undefined && session.expiresAt-Date.now()<5*60*1000) {
         assertOpening();
-        starting = false;
-        return await start(true, {portalId:session.portalId,sessionExpiresAt:session.expiresAt}, autoRenewals);
+        openingRunId = null;
+        return await start(true, {portalId:session.portalId,sessionExpiresAt:session.expiresAt}, autoRenewals, runId);
       }
       const fingerprint = await authFingerprint();
       if (recovery && "cancelled" in recovery) await requireCurrent(recovery);
@@ -648,7 +673,7 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
         sessionExpiresAt:session.expiresAt,
         autoRenewals,
         state: {
-          runId: crypto.randomUUID(),
+          runId,
           phase: "checking",
           total: 0,
           checked: 0,
@@ -664,15 +689,15 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
       };
       operation = op;
       await persist(op);
-      void discover(op);
+      if (!op.cancelled) void discover(op);
       return op.state;
     } finally {
       if (openingPage?.revision === revision) openingPage = null;
-      starting = false;
+      if (revision === openingRevision) openingRunId = null;
     }
   }
   async function activate(ids: string[], runId: string) {
-    if (activating) throw new Error("A BofA activation is already starting.");
+    if (openingRunId !== null || activating) throw new Error("A BofA operation is already starting.");
     activating = true;
     try {
       if (await options.isOtherBusy?.()) throw new Error("Finish or stop the current offer check first.");
@@ -716,14 +741,21 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
       }
       op.state.phase = "activating";
       op.state.added = 0;
+      op.state.activatedIds = [];
+      op.state.activationTimes = [];
+      op.state.activationTotal = ids.length;
+      op.state.stopping = false;
       op.state.error = null;
+      if (op.state.saveStatus !== "queued_for_retry") op.state.saveStatus = "saving";
       await persist(op);
       void (async () => {
         let issued = 0;
         try {
           for (const id of ids) {
+            if (op.state.stopping) break;
             await requireCurrent(op);
             const before = await detail(op, id);
+            if (op.state.stopping) break;
             if (before.action !== "activate") continue;
             // Once a PUT has been issued, do not automatically repeat it after an uncertain response.
             const response = z
@@ -740,32 +772,66 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
                 "BofA accepted activation but has not confirmed it. Check again before retrying.",
               );
             op.state.added++;
+            op.state.activatedIds?.push(id);
             op.state.offers = op.state.offers.map((o) =>
               o.issuerOfferId === id ? verified : o,
             );
             if (op.state.offerCacheMeta) delete op.state.offerCacheMeta[id];
             delete op.cachedMeta[id];
-            await save(op, [verified]);
-            if (op.state.saveStatus !== "queued_for_retry") op.cachedOffers.set(id,verified);
+            const capturedAt = new Date().toISOString();
+            await save(op, [verified], capturedAt);
+            if (op.state.saveStatus !== "queued_for_retry") {
+              op.state.activationTimes?.push(Date.parse(capturedAt));
+              op.cachedOffers.set(id, verified);
+            }
             await persist(op);
           }
-          op.state.phase = "completed";
-          if (op.state.saveStatus !== "queued_for_retry")
-            op.state.saveStatus = "saved";
-          await pullOfferUrlCache(op.scope);
         } catch (error) {
-          op.state.phase = op.cancelled ? "cancelled" : "failed";
-          op.state.error =
-            error instanceof Error
+          if (!(error instanceof BofaActivationStopped)) {
+            op.state.phase = "failed";
+            op.state.error = error instanceof Error
               ? error.message
               : "Activation could not be verified.";
+            if (op.state.saveStatus === "saving") op.state.saveStatus = "failed";
+          }
         } finally {
+          if (op.state.phase === "activating") {
+            op.state.phase = op.state.stopping ? "cancelled" : "completed";
+            op.state.reviewFinished = op.state.phase === "cancelled" && !op.state.added;
+            if (op.state.saveStatus !== "queued_for_retry") op.state.saveStatus = "saved";
+          }
+          delete op.state.stopping;
           await recordOfferActivations(auth?.email, activationRunId, issued);
           await persist(op);
+          if (op.state.added && operation === op && await scopeCurrent(op.scope, op.generation))
+            await pullOfferUrlCache(op.scope);
         }
       })();
       return op.state;
     } finally { activating = false; }
+  }
+  async function stop(runId: string) {
+    if (openingRunId === runId) {
+      openingRevision++;
+      openingRunId = null;
+      openingPage = null;
+    }
+    const op = operation;
+    if (!op || op.state.runId !== runId) return;
+    if (op.state.phase === "activating") {
+      op.state.stopping = true;
+    } else if (op.state.phase === "checking" || op.state.reconnecting) {
+      op.cancelled = true;
+      op.state.phase = "cancelled";
+      op.state.reconnecting = false;
+      op.state.reviewFinished = true;
+      op.state.error = null;
+      delete op.state.retryAt;
+    } else if (op.state.phase === "ready") {
+      // The final detail can arrive between clicking Cancel and receiving it.
+      op.state.reviewFinished = true;
+    } else return;
+    await persist(op);
   }
   chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
     const envelope = z
@@ -788,7 +854,7 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
         if (type === "BOFA_PORTAL_CHECK" || type === "BOFA_PORTAL_SIGN_IN")
           return respond({
             ok: true,
-            state: await start(type === "BOFA_PORTAL_SIGN_IN"),
+            state: await start(type === "BOFA_PORTAL_SIGN_IN", undefined, 0, runId),
           });
         if (type === "BOFA_PORTAL_ACTIVATE")
           return respond({
@@ -796,27 +862,26 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
             state: await activate(ids ?? [], runId ?? ""),
           });
         if (type === "BOFA_PORTAL_FINISH" || type === "BOFA_PORTAL_REVIEW") {
-          if (!operation || operation.state.runId !== runId ||
-              (operation.state.phase !== "ready" && operation.state.phase !== "completed")) {
+          const op = operation;
+          if (!op || op.state.runId !== runId ||
+              (op.state.phase !== "ready" && op.state.phase !== "completed")) {
             throw new Error("Check offers again before continuing this review.");
           }
-          await requireCurrent(operation);
-          operation.state.reviewFinished = type === "BOFA_PORTAL_FINISH";
-          if (type === "BOFA_PORTAL_REVIEW") operation.state.phase = "ready";
-          await persist(operation);
+          await requireCurrent(op);
+          op.state.reviewFinished = type === "BOFA_PORTAL_FINISH";
+          if (type === "BOFA_PORTAL_REVIEW") op.state.phase = "ready";
+          await persist(op);
         }
-        if (type === "BOFA_PORTAL_CANCEL") openingRevision++;
-        if (type === "BOFA_PORTAL_CANCEL" && operation) {
-          operation.cancelled = true;
-          operation.state.phase = "cancelled";
-          operation.state.reconnecting = false;
-          delete operation.state.retryAt;
-          await persist(operation);
+        if (type === "BOFA_PORTAL_CANCEL" && runId) {
+          const cancelledOpening = openingRunId === runId && operation?.state.runId !== runId;
+          await stop(runId);
+          if (cancelledOpening) return respond({ ok: true, state: null });
         }
-        if (operation) {
-          if (!(await scopeCurrent(operation.scope, operation.generation)))
+        const current = operation;
+        if (current) {
+          if (!(await scopeCurrent(current.scope, current.generation)) || current !== operation)
             return respond({ ok: true, state: null });
-          return respond({ ok: true, state: operation.state });
+          return respond({ ok: true, state: current.state });
         }
         // A worker restart loses the bound issuer session. Preserve the result,
         // but require a fresh check before issuing any more activation writes.
@@ -847,6 +912,7 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
       } catch (error) {
         respond({
           ok: false,
+          cancelled: error instanceof BofaOpeningCancelled,
           error:
             error instanceof Error ? error.message : "BofA operation failed.",
         });
@@ -863,12 +929,12 @@ export function registerBofaOffers(options: { isOtherBusy?: () => Promise<boolea
   }
   async function cancelPageOverlay(tabId: number, operationId: string) {
     const page = await getPageOverlay(tabId);
-    if (!page || page.operationId !== operationId) return false;
-    openingRevision++;
-    openingPage = null;
+    if (!page || page.operationId !== operationId || !openingRunId ||
+        openingPage?.operationId !== operationId) return false;
+    await stop(openingRunId);
     return true;
   }
   return { getPageOverlay, cancelPageOverlay,
-    isBusy: () => starting || activating || operation?.state.phase === "checking" || operation?.state.phase === "activating" };
+    isBusy: () => openingRunId !== null || activating || operation?.state.phase === "checking" || operation?.state.phase === "activating" };
 
 }

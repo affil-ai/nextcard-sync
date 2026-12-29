@@ -8,7 +8,7 @@
 
 import type { LoginState } from "../lib/types";
 import { createContentScriptRunControl } from "../lib/content-script-run-control";
-import { showOverlay, updateOverlay, updateOverlayProgress } from "../lib/overlay";
+import { updateOverlayProgress } from "../lib/overlay";
 import { createLoginStateMonitor } from "../lib/login-state-monitor";
 
 const runControl = createContentScriptRunControl("chase");
@@ -120,7 +120,6 @@ async function runExtraction(attemptId: string) {
   await runControl.sendMessage(attemptId, { type: "LOGIN_STATE", state: loginState });
 
   if (loginState === "logged_out" || loginState === "mfa_challenge") {
-    showOverlay("waiting_for_login", "chase");
     await runControl.sendMessage(attemptId, {
       type: "STATUS_UPDATE",
       status: "waiting_for_login",
@@ -138,7 +137,6 @@ async function runExtraction(attemptId: string) {
     return;
   }
 
-  updateOverlay("extracting", "chase");
   updateOverlayProgress("Finding your Chase cards...");
   const found = await waitForSelector(".card-details, .points-balance");
   const chaseCardEl = document.querySelector(".card-details .mds-body-large-heavier");
@@ -172,7 +170,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     sendResponse({ ok: true });
   }
   if (message.type === "UPDATE_OVERLAY_PROGRESS") {
-    updateOverlay("extracting", "chase");
     updateOverlayProgress(message.message);
     sendResponse({ ok: true });
     return true;
@@ -183,38 +180,5 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-let syncActive = false;
-const monitor = createLoginStateMonitor({
-  provider: "chase",
-  detectLoginState,
-  onStateChange(newState) {
-    if (!syncActive) return;
-    if (newState === "logged_in") {
-      updateOverlay("extracting", "chase");
-    } else if (newState === "mfa_challenge") {
-      updateOverlay("mfa_challenge", "chase");
-    } else {
-      updateOverlay("waiting_for_login", "chase");
-    }
-  },
-});
+const monitor = createLoginStateMonitor({ provider: "chase", detectLoginState });
 monitor.start();
-const initialState = monitor.getState();
-chrome.runtime.sendMessage({ type: "GET_PROVIDER_STATUS", provider: "chase" }, (r) => {
-  const s = r?.status;
-  if (s === "extracting" || (s === "detecting_login" && initialState === "logged_in")) {
-    syncActive = true;
-    showOverlay("extracting", "chase");
-    if (typeof r?.progressMessage === "string") {
-      updateOverlayProgress(r.progressMessage);
-    } else {
-      const cardNameEl = document.querySelector(".card-details .mds-body-large-heavier");
-      if (cardNameEl) {
-        updateOverlayProgress(`Syncing ${cardNameEl.textContent?.trim().replace(/®/g, "")}...`);
-      }
-    }
-  } else if ((s === "waiting_for_login" || s === "detecting_login") && initialState !== "logged_in") {
-    syncActive = true;
-    showOverlay("waiting_for_login", "chase");
-  }
-});

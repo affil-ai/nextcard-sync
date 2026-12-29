@@ -1,0 +1,23 @@
+@import "../brand.css";
+
+:root { color: #342019; font: 400 16px/1.6 var(--nextcard-font); }
+body { max-width: 660px; margin: auto; padding: 0 clamp(18px, 5vw, 36px) 60px; }
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 20px 0;
+  border-bottom: 1px solid #eae6e3;
+  font-size: 14px;
+}
+h1 { margin: 36px 0 16px; font-size: clamp(28px, 5vw, 36px); letter-spacing: -.03em; }
+h2 { margin: 32px 0 12px; font-size: 20px; letter-spacing: -.02em; }
+ul { padding-left: 22px; margin-block: 8px 24px; }
+li { margin: 6px 0; }
+li::marker { color: #945200; }
+details { border-top: 1px solid #eae6e3; }
+summary { cursor: pointer; padding: 14px 4px; font-weight: 700; }
+summary:hover { color: #945200; }
+summary:focus-visible, a:focus-visible { outline: 2px solid #342019; outline-offset: 3px; }

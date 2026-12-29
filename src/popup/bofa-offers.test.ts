@@ -143,15 +143,20 @@ it.each([true, false])(
     if (!all) {
       state.phase = "completed";
       state.added = 1;
+      state.activatedIds = ["2"];
       state.offers = state.offers.map(o => o.issuerOfferId === "2" ? { ...o, action: "activated" } : o);
       await vi.advanceTimersByTimeAsync(1500);
+      const view = document.querySelector<HTMLButtonElement>('[data-view-offers="bofa"]');
+      expect(view?.hidden).toBe(false);
+      expect(view?.textContent).toContain("View offers in nextcard");
+      expect(document.querySelector(".tool-status")?.textContent).toContain("1 offer activated");
       const more = Array.from(document.querySelectorAll("button")).find(b => b.textContent === "Add more offers");
       expect(more?.hidden).toBe(false);
       more?.click();
       await vi.advanceTimersByTimeAsync(0);
       expect(document.querySelector<HTMLElement>(".offer-review")?.hidden).toBe(false);
       expect(document.querySelectorAll(".offer-review-row")).toHaveLength(1);
-      expect(document.body.textContent).toContain("1 of 1 selected");
+      expect(document.body.textContent).toContain("All selected");
       const activateRemaining = Array.from(document.querySelectorAll("button")).find(b => b.textContent === "Activate all 1 offer");
       activateRemaining?.click();
       const confirmRemaining = Array.from(document.querySelectorAll("button")).find(b => b.textContent === "Activate 1 offer");
@@ -187,7 +192,7 @@ it("shows automatic cooldown progress and keeps cancellation available", async (
   expect(cancel?.hidden).toBe(false);
   cancel?.click();
   await vi.advanceTimersByTimeAsync(0);
-  expect(send).toHaveBeenCalledWith({type:"BOFA_PORTAL_CANCEL"});
+  expect(send).toHaveBeenCalledWith({type:"BOFA_PORTAL_CANCEL", runId: "cooldown"});
 });
 
 it("offers a sign-in recovery action for an expired issuer session", async () => {
@@ -207,5 +212,87 @@ it("offers a sign-in recovery action for an expired issuer session", async () =>
   expect(login).toBeDefined();
   login?.click();
   await vi.advanceTimersByTimeAsync(0);
-  expect(send).toHaveBeenCalledWith({ type: "BOFA_PORTAL_SIGN_IN" });
+  expect(send).toHaveBeenCalledWith({ type: "BOFA_PORTAL_SIGN_IN", runId: expect.any(String) });
+});
+
+it("explains opening and eligibility, discards a stale poll and collapses a stopped check", async () => {
+  vi.useFakeTimers();
+  document.body.innerHTML = '<section id="bofaOffersCard"></section>';
+  const state: BofaPortalState = {
+    runId: "read", phase: "checking", total: 1431, checked: 26, discovered: 1431,
+    added: 0, failed: 0, offers: [], saveStatus: "saving", error: null,
+  };
+  let late: (() => void) | undefined;
+  const stalePoll = new Promise<void>((resolve) => { late = resolve; });
+  let polls = 0;
+  const send = vi.fn(async ({ type }: { type: string }) => {
+    if (type === "BOFA_PORTAL_STATUS" && ++polls === 1) await stalePoll;
+    if (type === "BOFA_PORTAL_CANCEL") {
+      return { ok: true, state: { ...state, phase: "cancelled", error: "The operation stopped or the selected account changed." } };
+    }
+    return { ok: true, state };
+  });
+  vi.stubGlobal("chrome", { runtime: { sendMessage: send } });
+  mountBofaOffers();
+  const check = document.querySelector<HTMLButtonElement>("#bofaOffersDiscoverBtn");
+  check?.click();
+  const guidance = document.querySelector<HTMLElement>(".bofa-guidance");
+  const body = document.querySelector<HTMLElement>(".tool-expand");
+  expect(guidance?.textContent).toContain("close the prompt or select Block");
+  expect(document.querySelector("[role=progressbar]")?.hasAttribute("aria-valuenow")).toBe(false);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(guidance?.textContent).toContain("choose which offers to activate");
+  expect(document.querySelector(".tool-status")?.textContent).toContain("Checking eligibility · 26 of 1,431");
+  expect(document.querySelector("[role=progressbar]")?.getAttribute("aria-valuenow")).toBe("26");
+  expect(check?.hidden).toBe(true);
+  const stop = Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "Cancel" && !button.hidden);
+  stop?.click();
+  await vi.advanceTimersByTimeAsync(0);
+  late?.();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(body?.hidden).toBe(true);
+  expect(check?.hidden).toBe(false);
+  expect(check?.disabled).toBe(false);
+  expect(document.querySelector(".error-box")?.textContent).toBe("");
+  expect(send.mock.calls.some(([m]) => m.type === "BOFA_PORTAL_FINISH")).toBe(false);
+  check?.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(body?.hidden).toBe(false);
+});
+
+it("keeps a stopped activation in view once, then returns to all issuers without trying to finish a review", async () => {
+  vi.useFakeTimers();
+  document.body.innerHTML = '<section id="toolsTabPanel"><div id="bofaOffersCard"></div></section>';
+  const state: BofaPortalState = {
+    runId: "partial", phase: "activating", total: 1431, checked: 1431, discovered: 1431,
+    added: 0, failed: 0, offers: [], saveStatus: "saving", error: null, activationTotal: 2,
+  };
+  const send = vi.fn(async ({ type }: { type: string }) => {
+    if (type === "BOFA_PORTAL_CANCEL") state.stopping = true;
+    return { ok: true, state };
+  });
+  vi.stubGlobal("chrome", { runtime: { sendMessage: send } });
+  mountBofaOffers();
+  await vi.advanceTimersByTimeAsync(0);
+  const stop = Array.from(document.querySelectorAll("button")).find((b) => b.textContent === "Stop after current offer");
+  stop?.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(stop?.disabled).toBe(true);
+  expect(document.querySelector(".tool-status")?.textContent).toBe("Finishing the current offer…");
+  state.stopping = false;
+  state.phase = "cancelled";
+  state.added = 1;
+  state.saveStatus = "saved";
+  await vi.advanceTimersByTimeAsync(1500);
+  expect(document.querySelector(".tool-status")?.textContent).toContain("Stopped · 1 offer activated · saved to nextcard");
+  const back = document.querySelector<HTMLButtonElement>("#bofaOffersCard > .tool-link-btn");
+  expect(back?.textContent).toBe("All issuers");
+  back?.click();
+  await vi.advanceTimersByTimeAsync(1500);
+  expect(document.querySelector(".bofa-operation-open")).toBeNull();
+  expect(send.mock.calls.some(([m]) => m.type === "BOFA_PORTAL_FINISH")).toBe(false);
+  window.dispatchEvent(new Event("pagehide"));
+  mountBofaOffers();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(document.querySelector(".bofa-operation-open")).toBeNull();
 });

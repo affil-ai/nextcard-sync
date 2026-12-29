@@ -9,6 +9,24 @@ function getRequiredElement<T extends HTMLElement>(id: string) {
   return element as T;
 }
 
+export const travelElements = {
+  panel: getRequiredElement<HTMLElement>("travelSync"),
+  title: getRequiredElement<HTMLHeadingElement>("travelTitle"),
+  exit: getRequiredElement<HTMLButtonElement>("travelExit"),
+  position: getRequiredElement<HTMLElement>("travelPosition"),
+  duration: getRequiredElement<HTMLElement>("travelDuration"),
+  progress: getRequiredElement<HTMLProgressElement>("travelProgress"),
+  current: getRequiredElement<HTMLElement>("travelCurrent"),
+  step: getRequiredElement<HTMLElement>("travelStep"),
+  instructions: getRequiredElement<HTMLElement>("travelInstructions"),
+  actions: getRequiredElement<HTMLElement>("travelActions"),
+  primary: getRequiredElement<HTMLButtonElement>("travelPrimary"),
+  skip: getRequiredElement<HTMLButtonElement>("travelSkip"),
+  error: getRequiredElement<HTMLElement>("travelError"),
+  notice: getRequiredElement<HTMLElement>("travelNotice"),
+  queue: getRequiredElement<HTMLOListElement>("travelQueue"),
+};
+
 export const coreViews = {
   loading: getRequiredElement<HTMLDivElement>("loadingView"),
   auth: getRequiredElement<HTMLDivElement>("authView"),
@@ -74,6 +92,5 @@ export const consentElements = {
 };
 
 export const footerElements = {
-  versionFooter: getRequiredElement<HTMLDivElement>("versionFooter"),
-  changelog: getRequiredElement<HTMLDivElement>("changelog"),
+  versionFooter: getRequiredElement<HTMLAnchorElement>("versionFooter"),
 };

@@ -202,6 +202,10 @@ export async function collectBofaOfferIds(
 export const bofaPortalStateSchema = z.object({
   runId: z.string(),
   reviewFinished: z.boolean().optional(),
+  activatedIds: z.array(z.string()).optional(),
+  activationTimes: z.array(z.number().int().positive()).optional(),
+  activationTotal: z.number().int().positive().optional(),
+  stopping: z.boolean().optional(),
   phase: z.enum([
     "checking",
     "ready",

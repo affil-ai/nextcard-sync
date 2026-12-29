@@ -1,6 +1,6 @@
 const DISMISSED_KEY = "pinReminderDismissed";
 
-/** Show the toolbar pointer while unpinned, until explicitly hidden. */
+/** Show the reminder while unpinned, until explicitly dismissed. */
 export function initializePinReminder() {
   const reminderElement = document.getElementById("pinReminder");
   const dismissButton = document.getElementById("dismissPinReminder");

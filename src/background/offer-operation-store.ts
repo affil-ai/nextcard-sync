@@ -15,6 +15,7 @@ import type { HouseholdOperationScope } from "../lib/household-context";
 
 type OperationPatch = Partial<Omit<OfferOperationState, "runId" | "issuer" | "startedAt">>;
 const UNATTACHED_OPENING_TTL_MS = 30_000;
+const tabStorageKey = (issuer: OfferIssuer) => `nextcard_issuer_tab_${issuer}`;
 
 export function createOfferOperationStore(options: {
   /** Called after each persisted phase change; `previous` is null for a new run. */
@@ -32,8 +33,18 @@ export function createOfferOperationStore(options: {
 
   async function hydrate() {
     if (hydrated) return snapshot;
-    hydrationPromise ??= chrome.storage.local.get(OFFER_OPERATION_STORAGE_KEY).then((stored) => {
+    hydrationPromise ??= chrome.storage.local.get(OFFER_OPERATION_STORAGE_KEY).then(async (stored) => {
       snapshot = normalizeOfferOperationSnapshot(stored[OFFER_OPERATION_STORAGE_KEY]);
+      // Chrome tab IDs are unique only in a single browser session. A sleeping
+      // service worker can resume its tabs, but a browser restart cannot.
+      const runs = [snapshot.active, ...Object.values(snapshot.history)];
+      const keys = runs.flatMap((run) => run?.ownedTabId != null ? [tabStorageKey(run.issuer)] : []);
+      if (keys.length) {
+        const session = await chrome.storage.session?.get(keys).catch(() => null);
+        for (const run of runs) {
+          if (run && session?.[tabStorageKey(run.issuer)] !== run.ownedTabId) run.ownedTabId = null;
+        }
+      }
       hydrated = true;
       return snapshot;
     });
@@ -143,7 +154,10 @@ export function createOfferOperationStore(options: {
     return result;
   }
 
-  async function patch(runId: string, changes: OperationPatch) {
+  async function patch(
+    runId: string,
+    update: OperationPatch | ((current: OfferOperationState) => OperationPatch | null),
+  ) {
     await hydrate();
     const patchesActiveRun = snapshot.active?.runId === runId;
     const current =
@@ -152,6 +166,8 @@ export function createOfferOperationStore(options: {
         : Object.values(snapshot.history).find((state) => state?.runId === runId) ?? null;
     if (!current) return null;
 
+    const changes = typeof update === "function" ? update(current) : update;
+    if (!changes) return null;
     const next = applyOfferOperationPatch(current, changes);
     if (!next) return null;
     snapshot = {
@@ -160,6 +176,9 @@ export function createOfferOperationStore(options: {
         : snapshot.active,
       history: { ...snapshot.history, [next.issuer]: next },
     };
+    if (patchesActiveRun && changes.ownedTabId != null && changes.ownedTabId !== current.ownedTabId) {
+      await chrome.storage.session?.set({ [tabStorageKey(next.issuer)]: changes.ownedTabId }).catch(() => {});
+    }
     await persist();
     if (next.phase !== current.phase) options.onPhaseChange?.(current, next);
     return next;
@@ -173,18 +192,14 @@ export function createOfferOperationStore(options: {
     const current = snapshot.active?.runId === runId
       ? snapshot.active
       : null;
-    const preserveRecentCompletion =
-      current?.phase === "checking"
-      && current.added > 0
-      && current.saveStatus !== "not_started";
     return patch(runId, {
       phase: "ready_to_add",
       cards,
       checkedAt: new Date().toISOString(),
       error: null,
       total: null,
-      added: preserveRecentCompletion ? current.added : 0,
-      failed: preserveRecentCompletion ? current.failed : 0,
+      added: 0,
+      failed: 0,
       remaining: null,
       saveStatus: current?.saveStatus ?? "not_started",
       saveError: current?.saveError ?? null,
@@ -270,60 +285,14 @@ export function createOfferOperationStore(options: {
       : { ok: false as const, error: "invalid_transition" };
   }
 
-  async function continueAfterEnrollmentCompletion(runId: string) {
-    await hydrate();
-    const completed = Object.values(snapshot.history).find(
-      (state) => state?.runId === runId,
-    ) ?? null;
-    if (
-      !completed
-      || completed.phase !== "completed"
-      || completed.added === 0
-      // A queued save retries in the background, so it must not strand the card picker.
-      || (completed.saveStatus !== "saved" && completed.saveStatus !== "queued_for_retry")
-      || (completed.unverified ?? 0) > 0
-      || completed.cards.length === 0
-      || completed.selectedCardKeys.length === 0
-    ) {
-      return null;
-    }
-    if (snapshot.active && snapshot.active.runId !== runId) return null;
-
-    // Re-read availability after any activation. Old offer IDs must never stay actionable.
-    const cards = completed.cards.map((card): OfferOperationCard => ({
-      ...card, availableCount: null, countStatus: "unknown", sharedOfferCount: null, offers: null,
-    }));
-    const now = new Date().toISOString();
-    const next: OfferOperationState = {
-      ...createOfferOperation(
-        completed.issuer,
-        crypto.randomUUID(),
-        now,
-        completed.scope,
-      ),
-      phase: "checking",
-      ownedTabId: completed.ownedTabId,
-      checkedAt: completed.checkedAt ?? now,
-      cards,
-      selectedCardKeys: completed.selectedCardKeys,
-      added: completed.added,
-      failed: completed.failed,
-      saveStatus: completed.saveStatus,
-      saveError: completed.saveError,
-      pendingSaveRunId: completed.saveStatus === "queued_for_retry" ? runId : null,
-    };
-    snapshot = {
-      active: next,
-      history: { ...snapshot.history, [completed.issuer]: next },
-    };
-    await persist();
-    return next;
-  }
-
-  // Records a background save retry on its activation run, or on the refreshed check that replaced it.
   async function resolveQueuedSave(runId: string, changes: Pick<OperationPatch, "saveStatus" | "saveError">) {
-    const direct = await patch(runId, changes);
+    // A delayed discovery retry can outlive the review. It must never
+    // settle an in-flight activation or turn a verified save into a failure.
+    const direct = await patch(runId, (current) =>
+      current.saveStatus === "queued_for_retry" ? changes : null);
     if (direct) return direct;
+    // An earlier extension build could start a new check while a save
+    // was pending. Finish those persisted retries without starting a check.
     const carrier = Object.values(snapshot.history).find(
       (state) => state?.pendingSaveRunId === runId && state.saveStatus === "queued_for_retry",
     );
@@ -359,13 +328,11 @@ export function createOfferOperationStore(options: {
 
   async function clearAccountState() {
     await hydrate();
-    const ownedTabId = snapshot.active?.ownedTabId ?? null;
+    const active = snapshot.active;
     snapshot = { active: null, history: {} };
     hydrated = true;
     await chrome.storage.local.remove(OFFER_OPERATION_STORAGE_KEY);
-    if (ownedTabId != null) {
-      void chrome.tabs.remove(ownedTabId).catch(() => {});
-    }
+    return active;
   }
 
   return {
@@ -378,7 +345,6 @@ export function createOfferOperationStore(options: {
     getActiveRun,
     getRun,
     beginEnrollment,
-    continueAfterEnrollmentCompletion,
     resolveQueuedSave,
     markReady,
     cancel,

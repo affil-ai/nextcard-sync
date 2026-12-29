@@ -64,8 +64,8 @@ describe("getConnectedTravelProviderIds", () => {
     ];
 
     expect(getConnectedTravelProviderIds(summaries, [])).toEqual([
-      "aa",
       "hilton",
+      "aa",
     ]);
   });
 
@@ -98,10 +98,9 @@ it("lets a saved program cancel its active sync directly from the summary card",
       providerList, tourTooltip: document.createElement("div"),
       getFirstSyncCompleted: () => true, getExtensionProfile: () => null,
       getRewardsSummaries: () => [{ ...summary, provider: "capitalone", programName: "Capital One Miles" }],
-      getSyncAllState: () => ({ status: "idle", providerIds: [], currentProviderId: null, processedCount: 0, failedCount: 0, startedAt: null, updatedAt: null }),
       markFirstSyncCompleted() {}, onProviderSelected() {}, onLockedProviderSelected() {},
       onSummaryRemoveRequested: async () => ({ ok: true }), onSummarySelected() {}, onSummarySyncRequested, onSummaryCancelRequested, onAccountReady,
-      onSyncAllRequested() {}, onSyncAllCancelRequested() {},
+      onSyncAllRequested() {},
     });
     render(states);
     expect(providerList.querySelector(".rewards-summary-sync")).toBeNull();
@@ -112,7 +111,7 @@ it("lets a saved program cancel its active sync directly from the summary card",
     if (!(continueButton instanceof HTMLButtonElement)) throw new Error("Missing account preparation action");
     expect(continueButton.textContent).toBe("Continue sync");
     expect(providerList.querySelector(".rewards-sync-title")?.textContent).toBe("Sync for Mom");
-    expect(providerList.querySelector(".rewards-sync-help")?.textContent).toBe("Check the account in the Capital One tab. Switch accounts if needed.");
+    expect(providerList.querySelector(".rewards-sync-help")?.textContent).toBe("Sign in to Capital One, then continue when the right account is open.");
     expect(providerList.querySelector(".rewards-summary-card")?.textContent).not.toContain("Updating your saved balance");
     continueButton.click();
     expect(onAccountReady).toHaveBeenCalledWith("capitalone", "member-run");
@@ -153,7 +152,8 @@ it("lets a saved program cancel its active sync directly from the summary card",
     render(states);
     expect(providerList.querySelector(".rewards-summary-sync")).toBeNull();
     expect(providerList.querySelector(".rewards-summary-card")?.textContent).toContain("Not saved yet");
-    expect(providerList.querySelector(".rewards-summary-card")?.textContent).toContain("Nothing is saved until you confirm");
+    expect(providerList.querySelector(".rewards-summary-card .rewards-sync-progress")).toBeNull();
+    expect(providerList.querySelector(".rewards-summary-card .rewards-summary-details")).toBeNull();
     states.aa.status = "awaiting_confirmation";
     render(states);
     expect(providerList.querySelector('[data-sync-provider="aa"] button')?.hasAttribute("disabled")).toBe(true);
@@ -170,6 +170,8 @@ it("confirms a program removal, keeps failed requests visible, and retries the e
   const { createRuntimeStateStore } =
     await import("../../background/core/runtime-state");
   const states = createRuntimeStateStore().states;
+  states.chase = { ...states.chase, ...syncedState, data: { memberNumber: "ABCDE98765" } };
+  const openProgram = vi.fn();
   const remove = vi
     .fn()
     .mockResolvedValueOnce({ ok: false })
@@ -181,25 +183,16 @@ it("confirms a program removal, keeps failed requests visible, and retries the e
     getFirstSyncCompleted: () => true,
     getExtensionProfile: () => null,
     getRewardsSummaries: () => [summary],
-    getSyncAllState: () => ({
-      status: "idle",
-      providerIds: [],
-      currentProviderId: null,
-      processedCount: 0,
-      failedCount: 0,
-      startedAt: null,
-      updatedAt: null,
-    }),
     markFirstSyncCompleted() {},
     onProviderSelected() {},
     onLockedProviderSelected() {},
-    onSummarySelected() {},
+    onSummarySelected: openProgram,
     onSummaryRemoveRequested: remove,
     onSummarySyncRequested() {},
     onSummaryCancelRequested() {},
     onAccountReady: async () => true,
     onSyncAllRequested() {},
-    onSyncAllCancelRequested() {},
+
   });
   const click = (selector: string) => {
     const button = providerList.querySelector(selector);
@@ -208,7 +201,14 @@ it("confirms a program removal, keeps failed requests visible, and retries the e
     button.click();
   };
   render(states);
+  click(".rewards-summary-details");
+  expect(openProgram).toHaveBeenCalledWith(summary);
+  expect(providerList.textContent).not.toContain("98765");
+  expect(providerList.textContent).not.toContain("ABCDE");
+  providerList.querySelector("summary")?.click();
+  expect(providerList.querySelector("details")?.open).toBe(true);
   click(".rewards-summary-remove");
+  expect(providerList.querySelector(".rewards-remove-confirmation strong")?.textContent).toContain(summary.programName);
   expect(providerList.textContent).toContain("Your history stays saved");
   expect(remove).not.toHaveBeenCalled();
   click(".rewards-remove-cancel");

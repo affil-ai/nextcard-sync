@@ -283,6 +283,8 @@ export async function checkDoorDashTab(tabId: number) {
   return snapshot;
 }
 
+class DoorDashConnectionConflict extends Error {}
+
 export function registerDoorDashTest() {
   let busy = false;
   let operation: {
@@ -352,6 +354,12 @@ export function registerDoorDashTest() {
         .safeParse(result);
       if (body.operation === "benefits" && response.status === 400 && parsed.success && parsed.data.code === "invalid_request")
         throw new Error("Credit details need the backend update. Your credits have not changed.");
+      if (response.status === 409 && parsed.success) {
+        if (parsed.data.code === "account_already_connected")
+          throw new DoorDashConnectionConflict("This DoorDash login is already linked to a different card. Check your nextcard profile or sign in to a different DoorDash account.");
+        if (parsed.data.code === "card_already_connected")
+          throw new Error("This card is linked to a different DoorDash login. Check the account open in DoorDash or choose another card.");
+      }
       throw new Error(
         `nextcard could not save this sync (${parsed.success ? (parsed.data.code ?? response.status) : response.status}). Check the account, selected card, and backend deployment, then retry.`,
       );
@@ -477,6 +485,7 @@ export function registerDoorDashTest() {
         busy = false;
         respond({
           ok: false,
+          ...(error instanceof DoorDashConnectionConflict ? { code: "account_already_connected" } : {}),
           error:
             error instanceof Error ? error.message : "DoorDash sync failed.",
         });

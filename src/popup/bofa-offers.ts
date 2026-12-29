@@ -6,7 +6,7 @@ import { OfferReview } from "./offer-review";
 
 const responseSchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), state: bofaPortalStateSchema.nullable() }),
-  z.object({ ok: z.literal(false), error: z.string().optional() }),
+  z.object({ ok: z.literal(false), error: z.string().optional(), cancelled: z.boolean().optional() }),
 ]);
 
 export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSetupState) => void; requestCheck?: (start: () => void) => void; otherToolsBusy?: () => boolean } = {}) {
@@ -18,7 +18,7 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
   icon.className = "provider-icon";
   const image = document.createElement("img");
   image.src = new URL("../icons/bofa.jpg", import.meta.url).href;
-  image.alt = "Bank of America";
+  image.alt = "";
   icon.append(image);
   const info = document.createElement("div");
   info.className = "provider-info";
@@ -38,6 +38,8 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
   const status = document.createElement("div");
   status.className = "tool-status";
   status.setAttribute("aria-live", "polite");
+  const guidance = document.createElement("div");
+  guidance.className = "bofa-guidance";
   const notice = document.createElement("div");
   notice.className = "error-box";
   notice.setAttribute("role", "alert");
@@ -65,7 +67,7 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
   activateAll.className = "sync-btn";
   const activateSelected = document.createElement("button");
   activateSelected.type = "button";
-  activateSelected.className = "sync-btn sync-btn--secondary";
+  activateSelected.className = "sync-btn";
   actions.append(activateAll, activateSelected);
   const addMore = document.createElement("button");
   addMore.type = "button";
@@ -77,14 +79,13 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
   done.type = "button";
   done.className = "tool-link-btn";
   done.textContent = "Done";
-  const view = document.createElement("a");
+  const view = document.createElement("button");
+  view.type = "button";
   view.className = "tool-link-btn";
-  view.href = "https://nextcard.com/dashboard/offers";
-  view.target = "_blank";
-  view.rel = "noopener noreferrer";
-  view.textContent = "View offers →";
+  view.dataset.viewOffers = "bofa";
+  view.textContent = "View offers in nextcard ↗";
   links.append(done, view);
-  body.append(status, notice, signIn, progress, cancel, reviewHost, actions, addMore, links);
+  body.append(status, notice, signIn, progress, guidance, cancel, reviewHost, actions, links, addMore);
 
   const modal = document.createElement("div");
   modal.className = "consent-modal-backdrop";
@@ -119,7 +120,10 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
   let actionRevision = 0;
   let actionError: string | null = null;
   let activationTotal = 0;
-  let pendingLabel = "Opening Bank of America deals…";
+  let openingRunId: string | undefined;
+  let pendingLabel = "";
+  let pollRevision = 0;
+  let lastAppliedPoll = 0;
   let pending: {
     runId: string;
     ids: string[];
@@ -161,7 +165,7 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
       ?.classList.toggle("bofa-operation-open", expanded);
     const running =
       state?.phase === "checking" || state?.phase === "activating" || state?.reconnecting === true;
-    const needsSignIn =
+    const needsSignIn = (state?.phase !== "cancelled" || Boolean(actionError)) &&
       /session expired|session is unavailable|sign in to BofA|open.*deals.*portal|In BofA, open/i.test(
         actionError ?? state?.error ?? "",
       );
@@ -170,43 +174,64 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
     const card = reviewCard();
     const count = card.offers?.length ?? 0;
     const selected = state ? review.selected(state.runId, card).length : 0;
-    description.textContent = state?.offers.length
-      ? `${state.offers.length.toLocaleString()} offers ${state.saveStatus === "saved" ? "synced" : "found"}`
-      : running || actionPending
-        ? "Checking offers…"
-        : "Not checked · Check for offers";
-    check.textContent =
-      running || actionPending ? "Working" : state ? "Refresh" : "Check";
-    check.disabled = running || actionPending || Boolean(options.otherToolsBusy?.());
-    const current = state?.phase === "activating" ? state.added : state?.checked || state?.discovered || 0;
-    const progressTotal = state?.phase === "activating" ? activationTotal : state?.total;
-    status.textContent = actionPending
-      ? pendingLabel
-      : state?.reconnecting
-        ? "Reconnecting to BofA. Sign in if prompted. Your progress is saved."
-      : needsSignIn
-        ? "Sign in to continue checking your offers."
-      : state?.phase === "checking"
-        ? state.retryAt && state.retryAt > Date.now()
-          ? `Retrying BofA request in ${Math.ceil((state.retryAt - Date.now()) / 1000)}s…`
-          : state.checked
-          ? `Reading ${current.toLocaleString()} of ${state.total.toLocaleString()} offers…`
-          : `Finding offers${current ? ` · ${current.toLocaleString()} found` : ""}…`
-        : state?.phase === "activating"
-          ? activationTotal ? `Activating offers · ${state.added} of ${activationTotal} activated` : `Activating offers · ${state.added} activated`
-          : state?.phase === "completed" && !reviewingRemaining
-            ? `${state.added} offer${state.added === 1 ? "" : "s"} activated`
-            : state?.phase === "failed" ? "The check couldn't finish."
-          : state?.phase === "cancelled" ? "Check stopped."
-          : count
-              ? `${count} offer${count === 1 ? "" : "s"} available to activate`
-              : state?.offers.length
-                ? "You're up to date. Your offers are in nextcard."
-                : "Find and activate your Bank of America offers.";
+    const busy = running || actionPending;
+    const checking = state?.phase === "checking" && !actionPending ? state : null;
+    const activating = state?.phase === "activating" && !actionPending ? state : null;
+    const stopped = state?.phase === "cancelled";
+    const confirmed = (state?.phase === "completed" || stopped) && !reviewingRemaining;
+    const showingOutcome = expanded && confirmed && Boolean(state?.added) && !busy && !actionError;
+    root.classList.toggle("bofa-result", showingOutcome);
+    if (showingOutcome && done.parentElement !== root) root.insertBefore(done, body);
+    else if (!showingOutcome && done.parentElement !== links) links.prepend(done);
+    const checked = checking?.checked ?? 0;
+    const current = activating?.added ?? checked;
+    const progressTotal = activating ? activating.activationTotal ?? activationTotal
+      : checking && checked ? checking.total : 0;
+    const offersFound = state?.offers.length ?? 0;
+    description.hidden = busy || stopped || !offersFound;
+    description.textContent = offersFound
+      ? `${offersFound.toLocaleString()} offers ${state?.saveStatus === "saved" ? "synced" : "found"}`
+      : "";
+    check.hidden = busy || showingOutcome;
+    check.textContent = !state || (stopped && state.saveStatus !== "queued_for_retry") ? "Check" : "Refresh";
+    check.disabled = busy || Boolean(options.otherToolsBusy?.());
+    let label: string;
+    if (actionPending) label = pendingLabel;
+    else if (state?.reconnecting) label = "Reconnecting to BofA. Sign in if prompted. Your progress is saved.";
+    else if (needsSignIn) label = "Sign in to continue checking your offers.";
+    else if (checking) {
+      if (checking.retryAt && checking.retryAt > Date.now()) {
+        label = `Retrying BofA request in ${Math.ceil((checking.retryAt - Date.now()) / 1000)}s…`;
+      } else if (checking.total > 0 && checked >= checking.total) {
+        label = "Saving offers to nextcard…";
+      } else if (checked) {
+        label = `Checking eligibility · ${checked.toLocaleString()} of ${checking.total.toLocaleString()} offers`;
+      } else {
+        label = checking.discovered ? `Finding offers · ${checking.discovered.toLocaleString()} found` : "Finding offers…";
+      }
+    } else if (activating) {
+      label = activating.stopping ? "Finishing the current offer…" : progressTotal
+        ? `Activating offers · ${activating.added} of ${progressTotal} activated`
+        : `Activating offers · ${activating.added} activated`;
+    } else if (confirmed && state?.added) {
+      label = `${stopped ? "Stopped · " : ""}${state.added} offer${state.added === 1 ? "" : "s"} activated`;
+      if (state.saveStatus === "saved") label += " · saved to nextcard";
+    } else if (state?.phase === "failed") {
+      label = state.activationTotal ? "Activation couldn’t finish." : "The check couldn’t finish.";
+    } else if (count) label = `${count} offer${count === 1 ? "" : "s"} available to activate`;
+    else if (offersFound && state?.saveStatus === "saved") label = "You're up to date. Your offers are in nextcard.";
+    else label = "Find and activate your Bank of America offers.";
+    if (status.textContent !== label) status.textContent = label;
+    status.hidden = (ready && count > 0) || Boolean(stopped && !state?.added);
+    guidance.textContent = openingRunId || state?.reconnecting
+      ? "If the deals site asks for your location, close the prompt or select Block to continue."
+      : checking ? "You’ll choose which offers to activate after this check." : "";
+    guidance.hidden = !guidance.textContent;
     notice.textContent =
       actionError ??
       (state?.saveStatus === "queued_for_retry"
         ? "Some offers are waiting to sync. Refresh to retry."
+        : stopped ? null
         : state?.failed && state.phase === "ready"
           ? `${state.failed} offer${state.failed === 1 ? "" : "s"} couldn't be read. Your saved offers are still available.`
           : state?.error) ??
@@ -214,32 +239,37 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
     if (needsSignIn)
       notice.textContent = "We'll open BofA. After you sign in, we'll continue to your offers and resume the check.";
     notice.hidden = !notice.textContent || actionPending || state?.reconnecting === true;
-    progress.hidden = !running && !actionPending;
-    progress.setAttribute("aria-label", status.textContent);
-    progress.setAttribute("aria-valuemin", "0");
-    progress.setAttribute("aria-valuemax", String(progressTotal || 100));
+    progress.hidden = !busy;
+    progress.setAttribute("aria-label", label);
     if (progressTotal) {
+      progress.setAttribute("aria-valuemax", String(progressTotal));
       progress.setAttribute("aria-valuenow", String(current));
       fill.style.width = `${Math.min(100, (current / progressTotal) * 100)}%`;
     } else {
+      progress.removeAttribute("aria-valuemax");
       progress.removeAttribute("aria-valuenow");
-      fill.style.width = "35%";
+      fill.style.removeProperty("width");
     }
-    cancel.hidden = !running && !actionPending;
-    cancel.textContent =
-      state?.phase === "activating" ? "Stop after current offer" : "Cancel";
+    cancel.hidden = !openingRunId && (!running || actionPending);
+    cancel.disabled = Boolean(activating?.stopping);
+    cancel.textContent = activating
+      ? activating.stopping ? "Stopping…" : "Stop after current offer"
+      : "Cancel";
     reviewHost.hidden = !ready || !count;
     if (state && ready && count)
       review.render(reviewHost, state.runId, card, render);
     actions.hidden = !ready || !count;
     activateAll.textContent = `Activate all ${count} offer${count === 1 ? "" : "s"}`;
+    activateAll.hidden = selected !== count;
     activateAll.disabled = !ready || !count;
     activateSelected.textContent = `Activate ${selected} selected offer${selected === 1 ? "" : "s"}`;
-    activateSelected.hidden = !selected;
+    activateSelected.hidden = selected === count;
     activateSelected.disabled = !ready || !selected;
     addMore.hidden = state?.phase !== "completed" || reviewingRemaining || !count || needsSignIn || actionPending;
-    links.hidden = running || actionPending;
-    view.hidden = !state?.offers.length;
+    done.textContent = showingOutcome ? "All issuers" : state?.phase === "ready" ? "Cancel" : "Done";
+    view.hidden = !offersFound || state?.saveStatus !== "saved";
+    view.classList.toggle("sync-btn", showingOutcome);
+    links.hidden = busy || (showingOutcome && view.hidden);
     if (pending && (pending.runId !== state?.runId || !canReview()))
       closeConfirmation();
     options.onStateChange?.({ state, pending: actionPending, error: actionError });
@@ -254,30 +284,49 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
     return response.data;
   }
   function apply(next: z.infer<typeof bofaPortalStateSchema> | null) {
-    if (next && next.runId !== state?.runId) expanded = true;
+    if (next && next.runId !== state?.runId) {
+      // Restore work in progress. A saved result from a previous panel session
+      // must not take over the issuer list every time the sidebar opens.
+      expanded = actionPending || next.phase !== "completed" && next.phase !== "cancelled"
+        || next.saveStatus === "queued_for_retry";
+    }
+    if (!next && state && !actionError) expanded = false;
     if (next?.runId !== state?.runId || next?.phase !== "completed")
       reviewingRemaining = false;
     state = next;
-    if (state?.reviewFinished) expanded = false;
+    if (!actionError && state?.saveStatus !== "queued_for_retry" &&
+        (state?.reviewFinished || (state?.phase === "cancelled" && !state.added))) {
+      expanded = false;
+    }
     render();
   }
-  async function action(message: object) {
+  async function action(message: { type: string; runId?: string; ids?: string[] }) {
     const revision = ++actionRevision;
+    const opening = message.type === "BOFA_PORTAL_CHECK" || message.type === "BOFA_PORTAL_SIGN_IN";
+    openingRunId = opening ? crypto.randomUUID() : undefined;
     expanded = true;
     actionError = null;
     actionPending = true;
-    pendingLabel = "type" in message && message.type === "BOFA_PORTAL_ACTIVATE"
-      ? "Activating your offers…"
-      : "type" in message && message.type === "BOFA_PORTAL_SIGN_IN"
-        ? "Sign in on the BofA tab. Waiting for your offers…"
-        : "Opening Bank of America deals…";
+    pendingLabel = message.type === "BOFA_PORTAL_ACTIVATE" ? "Activating your offers…"
+      : message.type === "BOFA_PORTAL_SIGN_IN" ? "Sign in on the BofA tab to continue."
+      : opening ? "Opening Bank of America deals…"
+      : message.type === "BOFA_PORTAL_REVIEW" ? "Loading remaining offers…"
+      : "Stopping…";
     render();
     try {
-      const result = await send(message);
+      const result = await send(openingRunId ? { ...message, runId: openingRunId } : message);
       if (revision !== actionRevision) return;
-      if (result.ok) apply(result.state);
-      else
+      if (result.ok) {
+        if (message.type === "BOFA_PORTAL_CANCEL" && !result.state) {
+          // An opening check can be cancelled before it owns a portal session.
+          // Keep the previous run collapsed if status polling returns it.
+          expanded = false;
+        } else apply(result.state);
+      } else if (result.cancelled) {
+        expanded = false;
+      } else {
         actionError = result.error ?? "Could not check Bank of America offers.";
+      }
     } catch (error) {
       if (revision !== actionRevision) return;
       actionError =
@@ -285,7 +334,11 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
           ? error.message
           : "Could not contact the extension.";
     } finally {
-      if (revision === actionRevision) { actionPending = false; render(); }
+      if (revision === actionRevision) {
+        openingRunId = undefined;
+        actionPending = false;
+        render();
+      }
     }
   }
   function showConfirmation(all: boolean) {
@@ -300,8 +353,8 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
       ids,
       trigger: all ? activateAll : activateSelected,
     };
-    title.textContent = `Activate ${ids.length} offer${ids.length === 1 ? "" : "s"}?`;
-    confirmation.textContent = `Activate ${all ? "all " : ""}${ids.length} ${all ? "available" : "selected"} Bank of America offer${ids.length === 1 ? "" : "s"}. Offers that are already active or don't require activation won't be changed.`;
+    title.textContent = "Activate Bank of America offers?";
+    confirmation.textContent = "Only selected offers will be submitted. Offers that are already active or don't require activation won't be changed.";
     confirm.textContent = `Activate ${ids.length} offer${ids.length === 1 ? "" : "s"}`;
     modal.classList.add("visible");
     modal.setAttribute("aria-hidden", "false");
@@ -315,7 +368,8 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
     if (options.requestCheck) options.requestCheck(start); else start();
   };
   cancel.onclick = () => {
-    void action({ type: "BOFA_PORTAL_CANCEL" });
+    const runId = openingRunId ?? state?.runId;
+    if (runId) void action({ type: "BOFA_PORTAL_CANCEL", runId });
   };
   activateAll.onclick = () => showConfirmation(true);
   activateSelected.onclick = () => showConfirmation(false);
@@ -338,8 +392,14 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
     void action({ type: "BOFA_PORTAL_REVIEW", runId: state?.runId });
   };
   done.onclick = () => {
-    if (state?.phase === "completed") { expanded = false; render(); return; }
-    void action({ type: "BOFA_PORTAL_FINISH", runId: state?.runId });
+    if (state?.phase === "ready" && !state.reviewFinished) {
+      void action({ type: "BOFA_PORTAL_FINISH", runId: state.runId });
+      return;
+    }
+    expanded = false;
+    actionError = null;
+    render();
+    check.focus();
   };
   modal.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
@@ -354,9 +414,14 @@ export function mountBofaOffers(options: { onStateChange?: (state: BofaOffersSet
   render();
   async function poll() {
     if (actionPending) return;
+    const revision = actionRevision;
+    const poll = ++pollRevision;
     try {
       const result = await send({ type: "BOFA_PORTAL_STATUS" });
-      if (result.ok && !actionPending) apply(result.state);
+      if (result.ok && revision === actionRevision && poll > lastAppliedPoll && !actionPending) {
+        lastAppliedPoll = poll;
+        apply(result.state);
+      }
     } catch {
       /* The worker may restart between polls. */
     }

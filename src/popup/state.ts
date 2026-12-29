@@ -27,10 +27,12 @@ import {
   discoverProviderDataSchema,
   citiProviderDataSchema,
 } from "../contracts/loyalty-provider-data";
+import { idleTravelSync, normalizeTravelSyncState } from "../lib/travel-sync";
 import { orderedProviderIds } from "../providers/provider-groups";
 import type { HouseholdExtensionContext, HouseholdOperationScope } from "../lib/household-context";
 
 let displayedRewardsMemberId: string | null = null;
+let travelHasHousehold = false;
 
 export function getDisplayedRewardsMemberId() {
   return displayedRewardsMemberId;
@@ -40,6 +42,7 @@ let displayedHouseholdScope: HouseholdOperationScope | null | undefined;
 
 export function setDisplayedHouseholdScope(context: HouseholdExtensionContext | null, memberId: string | null) {
   const member = context?.members.find((candidate) => candidate.id === memberId);
+  travelHasHousehold = Boolean(context?.householdActivated && context.capabilities.householdReads && context.members.length > 1);
   displayedRewardsMemberId = member && !member.isPrimary ? member.id : null;
   displayedHouseholdScope = context && member ? {
     accountScopeId: context.accountScopeId,
@@ -71,51 +74,6 @@ export interface PopupSnapshot {
   extensionProfile: ExtensionProfile | null;
   rewardsSummaries: ExtensionRewardsSummary[];
   travelSyncState: TravelSyncState;
-}
-
-const idleTravelSyncState: TravelSyncState = {
-  status: "idle",
-  providerIds: [],
-  currentProviderId: null,
-  processedCount: 0,
-  failedCount: 0,
-  startedAt: null,
-  updatedAt: null,
-};
-
-function isKnownProviderId(value: unknown): value is ProviderId {
-  return typeof value === "string"
-    && orderedProviderIds.some((candidate) => candidate === value);
-}
-
-function normalizeTravelSyncState(value: unknown): TravelSyncState {
-  if (!isRecord(value)) return idleTravelSyncState;
-  const providerIds = Array.isArray(value.providerIds)
-    ? value.providerIds.filter(
-        isKnownProviderId,
-      )
-    : [];
-  const status = value.status === "running"
-    || value.status === "complete"
-    || value.status === "cancelled"
-    ? value.status
-    : "idle";
-  return {
-    status,
-    providerIds,
-    currentProviderId:
-      isKnownProviderId(value.currentProviderId)
-        ? value.currentProviderId
-        : null,
-    processedCount: typeof value.processedCount === "number"
-      ? Math.max(0, Math.floor(value.processedCount))
-      : 0,
-    failedCount: typeof value.failedCount === "number"
-      ? Math.max(0, Math.floor(value.failedCount))
-      : 0,
-    startedAt: typeof value.startedAt === "string" ? value.startedAt : null,
-    updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : null,
-  };
 }
 
 function emptyProviderState<T>(): ProviderSyncState<T> {
@@ -349,7 +307,7 @@ export async function loadInitialPopupState(): Promise<PopupSnapshot> {
   ]);
   const allStates = normalizeRuntimeProviderStates(liveStates);
 
-  return { auth, allStates, extensionProfile, rewardsSummaries, travelSyncState };
+  return { auth, allStates, extensionProfile, rewardsSummaries, travelSyncState: travelSyncState ?? idleTravelSync() };
 }
 
 function normalizeRuntimeProviderStates(value: unknown): ProviderStateMap {
@@ -378,21 +336,30 @@ export async function getTravelSyncStatus() {
   const response: unknown = await chrome.runtime.sendMessage({
     type: "GET_TRAVEL_SYNC_STATUS",
   });
-  return normalizeTravelSyncState(response);
+  return isRecord(response) ? normalizeTravelSyncState(response) : null;
 }
 
 export async function startTravelSync(providerIds: ProviderId[]) {
+  if (travelHasHousehold && !displayedHouseholdScope) return null;
   const response: unknown = await chrome.runtime.sendMessage({
     type: "START_TRAVEL_SYNC",
     providerIds,
+    expectedScope: travelHasHousehold ? displayedHouseholdScope : null,
   });
   if (!isRecord(response) || response.ok !== true) return null;
   return normalizeTravelSyncState(response.state);
 }
 
-export async function cancelTravelSync() {
+export async function skipTravelStep(provider: ProviderId, startedAt: string) {
   const response: unknown = await chrome.runtime.sendMessage({
-    type: "CANCEL_TRAVEL_SYNC",
+    type: "SKIP_TRAVEL_SYNC_STEP", provider, startedAt,
+  });
+  return isRecord(response) && response.ok === true;
+}
+
+export async function cancelTravelSync(startedAt: string | null) {
+  const response: unknown = await chrome.runtime.sendMessage({
+    type: "CANCEL_TRAVEL_SYNC", startedAt,
   });
   if (!isRecord(response) || response.ok !== true) return null;
   return normalizeTravelSyncState(response.state);
@@ -413,7 +380,7 @@ export async function pollPopupSnapshot() {
       auth,
       allStates: null,
       extensionProfile: null,
-      travelSyncState: idleTravelSyncState,
+      travelSyncState: idleTravelSync(),
     };
   }
 

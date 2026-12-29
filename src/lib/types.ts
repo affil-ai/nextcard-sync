@@ -34,7 +34,11 @@ export type SyncStatus =
   | "error";
 export type BackendSyncStatus = "saved" | "partial" | "blocked" | "failed";
 
+export type TravelSyncOutcome = "synced" | "skipped" | "failed";
+
 export interface TravelSyncState {
+  // Older saved batches have only aggregate counts, never guess their per-program outcomes.
+  outcomes?: Partial<Record<ProviderId, TravelSyncOutcome>>;
   status: "idle" | "running" | "complete" | "cancelled";
   providerIds: ProviderId[];
   currentProviderId: ProviderId | null;

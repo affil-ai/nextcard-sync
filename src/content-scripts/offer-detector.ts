@@ -7,6 +7,8 @@
  * site access at install time.
  */
 
+import { loadPageFont } from "../lib/page-font";
+
 const OFFER_URL_CACHE_KEY = "offerUrlCache";
 const DETECTED_OFFER_URL_CACHE_KEY = "detectedOfferUrlCache";
 
@@ -142,6 +144,7 @@ function showToast(offers: CachedOffer[], dismissKey: string): void {
 
   const iconUrl = chrome.runtime.getURL("src/icons/icon128.png");
 
+  loadPageFont();
   const host = document.createElement("div");
   host.id = "nextcard-offer-toast";
   const shadow = host.attachShadow({ mode: "closed" });
@@ -154,7 +157,7 @@ function showToast(offers: CachedOffer[], dismissKey: string): void {
         top: 20px;
         right: 20px;
         z-index: 2147483647;
-        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+        font-family: "nextcard Nunito", system-ui, sans-serif;
         pointer-events: auto;
       }
       .nc-toast {

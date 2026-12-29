@@ -1,3 +1,5 @@
+import { offersDashboardUrl, type OfferActivationLink } from "../../lib/offer-operation";
+import { openDashboard } from "../../lib/dashboard-navigation";
 import { redactLoyaltyIdentifier, redactLoyaltyIdentifiers } from "../../lib/loyalty-privacy";
 import type { ProviderId, ProviderSyncState, SyncStatus } from "../../lib/types";
 import { getDisplayedHouseholdScope, getDisplayedRewardsMemberId } from "../state";
@@ -7,7 +9,6 @@ const confirmModalTitle = document.getElementById("confirmModalTitle") as HTMLDi
 const confirmModalCancel = document.getElementById("confirmModalCancel") as HTMLButtonElement;
 const confirmModalConfirm = document.getElementById("confirmModalConfirm") as HTMLButtonElement;
 
-export const OFFERS_URL = `${__NEXTCARD_URL__}/dashboard/offers`;
 export const REWARDS_URL = `${__NEXTCARD_URL__}/dashboard/rewards`;
 
 const SUPPORT_EMAIL = "help@nextcard.com";
@@ -111,8 +112,8 @@ function showConfirmDelete(providerName: string, memberName?: string) {
   });
 }
 
-export function openOffers() {
-  chrome.tabs.create({ url: OFFERS_URL });
+export function openOffers(merchant?: string | null, activation?: OfferActivationLink) {
+  return openDashboard(offersDashboardUrl(getDisplayedRewardsMemberId(), merchant, activation));
 }
 
 export function openRewards(dashboardPath = "/dashboard/rewards") {
@@ -120,10 +121,15 @@ export function openRewards(dashboardPath = "/dashboard/rewards") {
     ? dashboardPath
     : "/dashboard/rewards";
   const url = new URL(safePath, __NEXTCARD_URL__);
+  // The dashboard expands the target program itself. Leave the rest of
+  // the wallet in view so members can explore their other programs.
+  url.searchParams.delete("q");
   const memberId = getDisplayedRewardsMemberId();
-  if (memberId) url.searchParams.set("member", memberId);
-  else url.searchParams.delete("member");
-  chrome.tabs.create({ url: url.toString() });
+  for (const key of ["member", "assignedTo"]) {
+    if (memberId) url.searchParams.set(key, memberId);
+    else url.searchParams.delete(key);
+  }
+  return openDashboard(url.toString());
 }
 
 export function updateWalletBtn(providerId: string, status: string) {

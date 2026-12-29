@@ -4,10 +4,7 @@ import type {
   ProviderId,
   ProviderSyncState,
 } from "../../lib/types";
-import {
-  formatRewardsSummaryBalance,
-  getRewardsSummaryMeta,
-} from "../../lib/rewards-summary";
+import { formatRewardsSummaryBalance } from "../../lib/rewards-summary";
 import { orderedProviderIds, providerGroups } from "../../providers/provider-groups";
 import {
   getProviderIconUrl,
@@ -17,7 +14,6 @@ import { escapeHtml, formatRelativeTime } from "../renderers/shared";
 import {
   getConnectedTravelProviderIds,
   hasConnectedRewards,
-  type RewardsSyncAllState,
 } from "./home-state";
 
 export function buildHomeSnapshot(
@@ -26,7 +22,6 @@ export function buildHomeSnapshot(
   firstSyncCompleted: boolean,
   extensionProfile: ExtensionProfile | null,
   previewRewardsGuide = false,
-  syncAllState?: RewardsSyncAllState,
 ) {
   return orderedProviderIds
     .map((providerId) => {
@@ -46,8 +41,7 @@ export function buildHomeSnapshot(
     })
     .join("|")
     + `|summaries:${JSON.stringify(rewardsSummaries)}`
-    + `|tour:${firstSyncCompleted}|preview:${previewRewardsGuide}|plan:${extensionProfile?.accountLevel ?? "unknown"}|locked:${extensionProfile?.lockedProviders.join(",") ?? ""}`
-    + `|syncAll:${syncAllState?.status ?? "idle"}:${syncAllState?.currentProviderId ?? ""}:${syncAllState?.processedCount ?? 0}:${syncAllState?.failedCount ?? 0}`;
+    + `|tour:${firstSyncCompleted}|preview:${previewRewardsGuide}|plan:${extensionProfile?.accountLevel ?? "unknown"}|locked:${extensionProfile?.lockedProviders.join(",") ?? ""}`;
 }
 
 export function createHomeRenderer(options: {
@@ -57,7 +51,6 @@ export function createHomeRenderer(options: {
   getRewardsGuidePreview?: () => boolean;
   getExtensionProfile: () => ExtensionProfile | null;
   getRewardsSummaries: () => ExtensionRewardsSummary[];
-  getSyncAllState: () => RewardsSyncAllState;
   markFirstSyncCompleted: () => void;
   onProviderSelected: (providerId: ProviderId) => void;
   onLockedProviderSelected: (providerId: ProviderId) => void;
@@ -67,7 +60,6 @@ export function createHomeRenderer(options: {
   onSummaryCancelRequested: (providerId: ProviderId) => void;
   onAccountReady: (providerId: ProviderId, attemptId: string) => Promise<boolean>;
   onSyncAllRequested: (providerIds: ProviderId[]) => void;
-  onSyncAllCancelRequested: () => void;
 }) {
   let lastHomeSnapshot = "";
   let removalId: string | null = null;
@@ -93,7 +85,6 @@ export function createHomeRenderer(options: {
     const previewRewardsGuide = options.getRewardsGuidePreview?.() ?? false;
     const extensionProfile = options.getExtensionProfile();
     const rewardsSummaries = options.getRewardsSummaries();
-    const syncAllState = options.getSyncAllState();
     const connectedRewards = hasConnectedRewards(
       allStates,
       rewardsSummaries,
@@ -106,12 +97,14 @@ export function createHomeRenderer(options: {
       firstSyncCompleted,
       extensionProfile,
       previewRewardsGuide,
-      syncAllState,
     );
     if (snapshot === lastHomeSnapshot) return;
     lastHomeSnapshot = snapshot;
 
-    options.providerList.innerHTML = "";
+    const focused = options.providerList.contains(document.activeElement) ? document.activeElement : null;
+    const focusedProvider = focused?.closest<HTMLElement>("[data-sync-provider]")?.dataset.syncProvider;
+    options.providerList.replaceChildren();
+    if (!rewardsSummaries.some((summary) => summary.loyaltyAccountId === removalId)) removalId = null;
 
     const summarizedProviders = new Set(
       rewardsSummaries.map((summary) => summary.provider),
@@ -121,12 +114,13 @@ export function createHomeRenderer(options: {
         rewardsSummaries,
         extensionProfile?.lockedProviders ?? [],
       );
-      const travelSyncInProgress = travelProviderIds.some((providerId) => {
+      const travelSyncInProgress = orderedProviderIds.some((providerId) => {
         const status = allStates[providerId]?.status;
         return (
           status === "extracting"
           || status === "detecting_login"
           || status === "waiting_for_login"
+          || status === "awaiting_confirmation"
         );
       });
       const heading = document.createElement("div");
@@ -136,60 +130,16 @@ export function createHomeRenderer(options: {
       groupLabel.textContent = "Your rewards";
       heading.appendChild(groupLabel);
 
-      if (travelProviderIds.length > 1 || syncAllState.status === "running") {
-        const actions = document.createElement("div");
-        actions.className = "rewards-sync-all-actions";
+      if (travelProviderIds.length > 1) {
         const syncAllButton = document.createElement("button");
         syncAllButton.className = "rewards-sync-all-btn";
         syncAllButton.type = "button";
-        syncAllButton.setAttribute(
-          "aria-label",
-          `Sync all ${travelProviderIds.length} connected airline and hotel programs`,
-        );
-        syncAllButton.disabled =
-          syncAllState.status === "running" || travelSyncInProgress;
-        syncAllButton.textContent = syncAllState.status === "running"
-          ? `Syncing ${syncAllState.processedCount + 1} of ${syncAllState.providerIds.length}…`
-          : travelSyncInProgress
-            ? "Sync in progress"
-            : "Sync travel";
-        syncAllButton.addEventListener("click", () =>
-          options.onSyncAllRequested(travelProviderIds)
-        );
-        actions.appendChild(syncAllButton);
-        if (syncAllState.status === "running") {
-          const cancelButton = document.createElement("button");
-          cancelButton.className = "rewards-sync-all-cancel";
-          cancelButton.type = "button";
-          cancelButton.textContent = "Cancel all";
-          cancelButton.addEventListener("click", options.onSyncAllCancelRequested);
-          actions.appendChild(cancelButton);
-        }
-        heading.appendChild(actions);
+        syncAllButton.disabled = travelSyncInProgress;
+        syncAllButton.textContent = travelSyncInProgress ? "Sync in progress" : "Sync travel";
+        syncAllButton.addEventListener("click", () => options.onSyncAllRequested(travelProviderIds));
+        heading.appendChild(syncAllButton);
       }
       options.providerList.appendChild(heading);
-
-      if (syncAllState.status !== "idle") {
-        const progress = document.createElement("div");
-        progress.className = syncAllState.failedCount > 0
-          ? "rewards-sync-all-status has-error"
-          : "rewards-sync-all-status";
-        progress.setAttribute("role", "status");
-        progress.setAttribute("aria-live", "polite");
-        if (syncAllState.status === "running" && syncAllState.currentProviderId) {
-          progress.textContent = `Syncing ${syncAllState.processedCount + 1} of ${syncAllState.providerIds.length}: ${providerRegistry[syncAllState.currentProviderId].name}.`;
-        } else if (syncAllState.status === "cancelled") {
-          progress.textContent = syncAllState.processedCount === 0
-            ? "Travel sync cancelled."
-            : `Travel sync cancelled after ${syncAllState.processedCount} of ${syncAllState.providerIds.length} programs.`;
-        } else {
-          const succeededCount = syncAllState.processedCount - syncAllState.failedCount;
-          progress.textContent = syncAllState.failedCount === 0
-            ? `All ${succeededCount} travel programs are up to date.`
-            : `Synced ${succeededCount} of ${syncAllState.processedCount} travel programs. ${syncAllState.failedCount} ${syncAllState.failedCount === 1 ? "needs" : "need"} attention.`;
-        }
-        options.providerList.appendChild(progress);
-      }
 
       for (const summary of rewardsSummaries) {
         const state = allStates[summary.provider];
@@ -202,7 +152,6 @@ export function createHomeRenderer(options: {
           || state?.status === "detecting_login"
           || state?.status === "waiting_for_login";
         card.classList.toggle("is-syncing", isSyncing);
-        const isSyncAllRunning = syncAllState.status === "running";
         const hasError =
           state?.pendingBackendPush
           || state?.status === "error"
@@ -215,34 +164,34 @@ export function createHomeRenderer(options: {
             : hasError
               ? "error"
               : "done";
-        const balance = formatRewardsSummaryBalance(summary);
-        const meta = getRewardsSummaryMeta(summary);
+        const balance = summary.provider === "discover" && summary.pointsBalance != null
+          ? summary.pointsBalance.toLocaleString("en-US", { style: "currency", currency: "USD" })
+          : formatRewardsSummaryBalance(summary);
         const lastSyncedAt = state?.lastSyncedAt ?? summary.lastSyncedAt;
         const lastSync = formatRelativeTime(lastSyncedAt);
         const iconUrl = summary.iconUrl
           ? new URL(summary.iconUrl, __NEXTCARD_URL__).toString()
           : getProviderIconUrl(summary.provider);
-        const providerLabel =
-          definition.name === summary.programName ? null : definition.name;
-
+        const unit = summary.provider === "discover" ? "cash back"
+          : summary.provider === "capitalone" || summary.provider === "citi" ? "rewards"
+          : definition.group === "Airlines" && summary.provider !== "southwest" ? "miles" : "points";
         card.innerHTML = `
           <div class="rewards-summary-header">
             <div class="provider-icon"><img src="${escapeHtml(iconUrl)}" alt="" /></div>
             <div class="rewards-summary-title">
               <strong>${escapeHtml(summary.programName)}</strong>
-              ${providerLabel ? `<span>${escapeHtml(providerLabel)}</span>` : ""}
+              <span>${awaitingConfirmation ? "Not saved yet · Confirm the account below" : `Synced ${lastSync ?? "recently"}`}</span>
             </div>
             ${!isSyncing ? `<div class="provider-status-dot ${dotClass}" aria-label="${awaitingConfirmation ? "Ready to confirm" : hasError ? "Needs attention" : "Synced"}"></div>` : ""}
           </div>
           <div class="rewards-summary-body">
-            ${balance ? `<strong class="rewards-summary-balance" aria-label="Balance ${escapeHtml(balance)}">${escapeHtml(balance)}</strong>` : ""}
+            ${balance ? `<strong class="rewards-summary-balance" aria-label="Balance ${escapeHtml(balance)}">${escapeHtml(balance)} <span>${unit}</span></strong>` : ""}
             ${summary.statusLevel ? `<span class="rewards-summary-status">${escapeHtml(summary.statusLevel)}</span>` : ""}
-            ${meta ? `<div class="rewards-summary-meta">${escapeHtml(meta)}</div>` : ""}
-            <div class="provider-last-sync">${awaitingConfirmation ? "Not saved yet · Confirm the account below" : `Synced ${lastSync ?? "recently"}`}</div>
+
           </div>
           <div class="rewards-summary-actions">
-            ${!isSyncing && !awaitingConfirmation ? `<button class="rewards-summary-primary rewards-summary-sync" type="button"${isSyncAllRunning ? " disabled" : ""}>${hasError ? "Try again" : "Sync again"}</button>` : ""}
-            <button class="rewards-summary-secondary rewards-summary-details" type="button">View details <span aria-hidden="true">→</span></button>
+            ${!isSyncing && !awaitingConfirmation ? `<button class="rewards-summary-primary rewards-summary-sync" type="button">${hasError ? "Try again" : "Sync again"}</button>` : ""}
+            ${!awaitingConfirmation ? `<button class="rewards-summary-secondary rewards-summary-details" type="button">View in nextcard <span aria-hidden="true">↗</span></button>` : ""}
           </div>
         `;
 
@@ -250,17 +199,17 @@ export function createHomeRenderer(options: {
         const actions = card.querySelector(".rewards-summary-actions");
         if (actions) card.appendChild(actions);
         if (isSyncing) card.querySelector(".rewards-summary-header")?.appendChild(createStopButton(summary.provider));
-        card
-          .querySelector<HTMLButtonElement>(".rewards-summary-details")
-          ?.addEventListener("click", () => options.onSummarySelected(summary));
+        card.querySelector(".rewards-summary-details")?.addEventListener("click", () => {
+          options.onSummarySelected(summary);
+        });
         card
           .querySelector<HTMLButtonElement>(".rewards-summary-sync")
           ?.addEventListener("click", () => options.onSummarySyncRequested(summary.provider));
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "rewards-summary-secondary rewards-summary-remove";
-        remove.textContent = "Remove program";
-        remove.disabled = isSyncing || awaitingConfirmation || isSyncAllRunning || removalPending;
+        remove.textContent = "Hide program…";
+        remove.disabled = isSyncing || awaitingConfirmation || removalPending;
         remove.addEventListener("click", () => {
           removalId = summary.loyaltyAccountId;
           removalError = false;
@@ -268,25 +217,51 @@ export function createHomeRenderer(options: {
           render(allStates);
           options.providerList.querySelector<HTMLButtonElement>(".rewards-remove-cancel")?.focus();
         });
-        actions?.appendChild(remove);
+        if (!isSyncing && !awaitingConfirmation && removalId !== summary.loyaltyAccountId) {
+          const menu = document.createElement("details");
+          menu.className = "program-options";
+          menu.setAttribute("name", "program-options");
+          const trigger = document.createElement("summary");
+          trigger.setAttribute("aria-label", "Manage " + summary.programName);
+          trigger.textContent = "•••";
+          menu.append(trigger, remove);
+          menu.addEventListener("keydown", (event) => {
+            if (event.key !== "Escape" || !menu.open) return;
+            menu.open = false;
+            trigger.focus();
+          });
+          menu.addEventListener("focusout", (event) => {
+            if (event.relatedTarget instanceof Node && !menu.contains(event.relatedTarget)) menu.open = false;
+          });
+          actions?.append(menu);
+        }
         if (removalId === summary.loyaltyAccountId) {
           const confirmation = document.createElement("div");
           confirmation.className = "rewards-remove-confirmation";
           confirmation.setAttribute("role", "group");
-          confirmation.setAttribute("aria-label", `Remove ${summary.programName}`);
+          confirmation.setAttribute("aria-label", `Hide ${summary.programName}`);
+          const question = document.createElement("strong");
+          question.textContent = `Hide ${summary.programName} from this profile?`;
           const help = document.createElement("p");
-          help.textContent = `Remove ${summary.programName} from this profile? Your history stays saved and future syncs keep it hidden. Restore it from Rewards on the website.`;
+          help.textContent = "Your history stays saved. Syncing won’t bring it back. Restore it from Rewards on the nextcard website.";
           const cancel = document.createElement("button");
           cancel.type = "button";
           cancel.className = "rewards-summary-secondary rewards-remove-cancel";
           cancel.textContent = "Cancel";
           cancel.disabled = removalPending;
-          cancel.onclick = () => { removalId = null; removalError = false; lastHomeSnapshot = ""; render(allStates); };
+          cancel.onclick = () => {
+            removalId = null;
+            removalError = false;
+            lastHomeSnapshot = "";
+            render(allStates);
+            const row = Array.from(options.providerList.querySelectorAll(".rewards-summary-card"))[rewardsSummaries.indexOf(summary)];
+            row?.querySelector<HTMLElement>(".program-options summary")?.focus();
+          };
           const confirm = document.createElement("button");
           confirm.type = "button";
           confirm.className = "rewards-summary-secondary rewards-remove-confirm";
-          confirm.textContent = removalPending ? "Removing…" : "Remove program";
-          confirm.disabled = removalPending || isSyncing || awaitingConfirmation || isSyncAllRunning;
+          confirm.textContent = removalPending ? "Hiding…" : "Hide program";
+          confirm.disabled = removalPending || isSyncing || awaitingConfirmation;
           confirm.onclick = () => {
             if (removalPending) return;
             removalPending = true;
@@ -302,11 +277,11 @@ export function createHomeRenderer(options: {
               render(allStates);
             });
           };
-          confirmation.append(help, cancel, confirm);
+          confirmation.append(question, help, cancel, confirm);
           if (removalError) {
             const error = document.createElement("p");
             error.setAttribute("role", "alert");
-            error.textContent = "Couldn't remove this program. Refresh your profile and try again.";
+            error.textContent = "Couldn’t hide this program. Refresh your profile and try again.";
             confirmation.append(error);
           }
           card.appendChild(confirmation);
@@ -326,7 +301,6 @@ export function createHomeRenderer(options: {
       if (group.label === "Banks") {
         groupLabel.classList.add("tour-target");
       }
-      groupLabel.style.marginTop = rewardsSummaries.length > 0 ? "20px" : "16px";
       groupLabel.textContent =
         rewardsSummaries.length > 0
           ? `Connect ${group.label.toLowerCase()}`
@@ -400,6 +374,15 @@ export function createHomeRenderer(options: {
       }
     }
 
+    if (focusedProvider && focused instanceof HTMLButtonElement) {
+      const row = Array.from(options.providerList.querySelectorAll<HTMLElement>("[data-sync-provider]")).find(
+        (element) => element.dataset.syncProvider === focusedProvider,
+      );
+      const replacement = Array.from(row?.querySelectorAll("button") ?? []).find(
+        (button) => button.className === focused.className && !button.disabled,
+      );
+      replacement?.focus({ preventScroll: true });
+    }
     const isSyncing = orderedProviderIds.some((providerId) => {
       const status = allStates[providerId]?.status;
       return (
@@ -413,7 +396,7 @@ export function createHomeRenderer(options: {
     options.providerList.classList.toggle("tour-locked", shouldLock);
     options.tourTooltip.classList.toggle(
       "visible",
-      previewRewardsGuide || !connectedRewards,
+      previewRewardsGuide || (!connectedRewards && !isSyncing),
     );
 
     if (!firstSyncCompleted && !previewRewardsGuide && connectedRewards) {
@@ -435,9 +418,7 @@ function appendSyncProgress(
     ? state.progressMessage ?? (state.status === "waiting_for_login" ? "Waiting for sign-in and verification" : "Opening your account…")
     : state.status === "error" || state.pendingBackendPush || state.backendSyncStatus === "partial"
       ? state.backendSyncError ?? state.error ?? "Your latest data has not been fully saved. Try again."
-      : state.status === "awaiting_confirmation"
-        ? "Review the account owner below. Nothing is saved until you confirm."
-        : null;
+      : null;
   if (!detail) return;
   const progress = document.createElement("div");
   progress.className = "rewards-sync-progress";
@@ -454,11 +435,23 @@ function appendSyncProgress(
     help.className = "rewards-sync-help";
     const providerName = providerRegistry[providerId].name;
     help.textContent = state.accountPreparation
-      ? `Check the account in the ${providerName} tab. Switch accounts if needed.`
+      ? `Sign in to ${providerName}, then continue when the right account is open.`
       : state.status === "waiting_for_login"
         ? `Finish sign-in and verification in the ${providerName} tab.`
         : `Keep the ${providerName} tab open until sync finishes.`;
     progress.appendChild(help);
+    if (state.status === "extracting" && !state.accountPreparation) {
+      const track = document.createElement("div");
+      track.className = "offers-progress-bar";
+      const indicator = document.createElement("div");
+      indicator.className = "offers-progress-bar-fill";
+      track.append(indicator);
+      track.setAttribute("aria-hidden", "true");
+      progress.append(track);
+    }
+    if (!state.accountPreparation && state.status === "extracting" && providerId === "bilt") {
+      help.textContent = "Keep the Bilt tab open while we check your wallet, Bilt Cash and tier progress.";
+    }
   }
   if (active && state.accountPreparation) {
     const preparation = state.accountPreparation;

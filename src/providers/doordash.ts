@@ -163,7 +163,11 @@ export const doorDashSaveReplySchema = z.discriminatedUnion("ok", [
     saved: z.number().int().nonnegative(),
     snapshot: doorDashSnapshotSchema,
   }),
-  z.object({ ok: z.literal(false), error: z.string() }),
+  z.object({
+    ok: z.literal(false),
+    error: z.string(),
+    code: z.literal("account_already_connected").optional(),
+  }),
 ]);
 
 export const doorDashUsageOptionSchema = z.object({
@@ -185,13 +189,6 @@ export const doorDashUsageConfirmationSchema = doorDashUsageOptionSchema
     periodEnd: true,
   })
   .extend({ uses: z.number().int().positive().max(10) });
-export const doorDashUsageOptionsReplySchema = z.discriminatedUnion("ok", [
-  z.object({
-    ok: z.literal(true),
-    options: z.array(doorDashUsageOptionSchema),
-  }),
-  z.object({ ok: z.literal(false), error: z.string() }),
-]);
 export const doorDashUsageConfirmReplySchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), amountUsed: z.number().nonnegative() }),
   z.object({ ok: z.literal(false), error: z.string() }),
@@ -206,8 +203,19 @@ export const doorDashCreditRowSchema = z.object({
   recordedUses: z.number().int().nonnegative().nullable().optional(),
   recordedAmount: z.number().nonnegative().optional(),
   cardCreditId: z.string().optional(),
+  // Itemized redemptions are read-only here. A missing breakdown means the
+  // recorded total cannot be allocated to specific orders.
+  individualUseSavings: z.array(z.number().nonnegative().nullable()).nullable().optional(),
 });
 export type DoorDashCreditRow = z.infer<typeof doorDashCreditRowSchema>;
+export const doorDashUsageOptionsReplySchema = z.discriminatedUnion("ok", [
+  z.object({
+    ok: z.literal(true),
+    options: z.array(doorDashUsageOptionSchema),
+    itemizedCredits: z.array(doorDashCreditRowSchema.omit({ cardCreditId: true })).optional(),
+  }),
+  z.object({ ok: z.literal(false), error: z.string() }),
+]);
 export const doorDashExpectedCreditsReplySchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), benefits: z.array(doorDashCreditRowSchema) }),
   z.object({ ok: z.literal(false), error: z.string() }),

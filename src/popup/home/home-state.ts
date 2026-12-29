@@ -2,12 +2,9 @@ import type {
   ExtensionRewardsSummary,
   ProviderId,
   ProviderSyncState,
-  TravelSyncState,
 } from "../../lib/types";
 import { orderedProviderIds } from "../../providers/provider-groups";
 import { providerRegistry } from "../../providers/provider-registry";
-
-export type RewardsSyncAllState = TravelSyncState;
 
 export function getConnectedTravelProviderIds(
   rewardsSummaries: ExtensionRewardsSummary[],
@@ -18,9 +15,9 @@ export function getConnectedTravelProviderIds(
   );
   const locked = new Set(lockedProviders);
 
-  return orderedProviderIds.filter((providerId) => (
-    summarizedProviders.has(providerId)
-    && providerRegistry[providerId].group !== "Banks"
+  // Each login runs once, in the same order the member sees in Rewards.
+  return [...summarizedProviders].filter((providerId) => (
+    providerRegistry[providerId].group !== "Banks"
     && !locked.has(providerId)
   ));
 }

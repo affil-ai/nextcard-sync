@@ -8,7 +8,7 @@
 
 import type { AtmosLoyaltyData, AtmosRewardCard, AtmosDiscount, LoginState } from "../lib/types";
 import { createContentScriptRunControl } from "../lib/content-script-run-control";
-import { showOverlay, updateOverlay, updateOverlayProgress } from "../lib/overlay";
+import { updateOverlayProgress } from "../lib/overlay";
 import { createLoginStateMonitor } from "../lib/login-state-monitor";
 
 const runControl = createContentScriptRunControl("atmos");
@@ -412,7 +412,6 @@ async function runOverviewExtraction(attemptId: string) {
   await runControl.sendMessage(attemptId, { type: "LOGIN_STATE", state: loginState });
 
   if (loginState === "logged_out" || loginState === "mfa_challenge") {
-    showOverlay("waiting_for_login", "atmos");
     await runControl.sendMessage(attemptId, {
       type: "STATUS_UPDATE",
       status: "waiting_for_login",
@@ -422,7 +421,6 @@ async function runOverviewExtraction(attemptId: string) {
     return;
   }
 
-  updateOverlay("extracting", "atmos");
   updateOverlayProgress("Reading miles and status...");
   await waitForSelector(".member-info, [data-test-id='account-overview-hero-banner'], [data-test-id='available-points-section']");
   await runControl.sleep(1000, attemptId);
@@ -483,31 +481,5 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-let syncActive = false;
-const monitor = createLoginStateMonitor({
-  provider: "atmos",
-  detectLoginState,
-  onStateChange(newState) {
-    if (!syncActive) return;
-    if (newState === "logged_in") {
-      updateOverlay("extracting", "atmos");
-    } else if (newState === "mfa_challenge") {
-      updateOverlay("mfa_challenge", "atmos");
-    } else {
-      updateOverlay("waiting_for_login", "atmos");
-    }
-  },
-});
+const monitor = createLoginStateMonitor({ provider: "atmos", detectLoginState });
 monitor.start();
-const initialState = monitor.getState();
-chrome.runtime.sendMessage({ type: "GET_PROVIDER_STATUS", provider: "atmos" }, (r) => {
-  const s = r?.status;
-  if (s === "extracting" || (s === "detecting_login" && initialState === "logged_in")) {
-    syncActive = true;
-    showOverlay("extracting", "atmos");
-    if (typeof r?.progressMessage === "string") updateOverlayProgress(r.progressMessage);
-  } else if ((s === "waiting_for_login" || s === "detecting_login") && initialState !== "logged_in") {
-    syncActive = true;
-    showOverlay("waiting_for_login", "atmos");
-  }
-});

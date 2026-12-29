@@ -83,9 +83,29 @@ describe("travel sync coordinator", () => {
       status: "complete",
       processedCount: 2,
       failedCount: 1,
+      outcomes: { aa: "failed", marriott: "synced" },
       currentProviderId: null,
     });
     expect(storage.set).toHaveBeenCalled();
+  });
+
+  it("remembers which programs were skipped, failed or completed after reopening", async () => {
+    const storage = createStorage();
+    const options = {
+      storage, isProviderId,
+      startProvider: async (provider: ProviderId) => provider !== "marriott",
+      waitForCompletion: async (provider: ProviderId) => ({
+        succeeded: provider === "hilton", skipped: provider === "aa",
+      }),
+      cancelProvider: async () => {},
+    };
+    const coordinator = createTravelSyncCoordinator(options);
+    await coordinator.start(["aa", "marriott", "hilton"]);
+    await waitForStatus(coordinator, "complete");
+    expect(await createTravelSyncCoordinator(options).resume()).toMatchObject({
+      status: "complete", processedCount: 3, failedCount: 2,
+      outcomes: { aa: "skipped", marriott: "failed", hilton: "synced" },
+    });
   });
 
   it("resumes the current provider after a worker restart", async () => {
@@ -374,7 +394,7 @@ it("clears a hung scan and ignores its late result after another scan starts", a
     cancelProvider: () => new Promise(() => {}),
   });
   await coordinator.start(["aa", "hilton"]);
-  await vi.waitFor(() => expect(waitForCompletion).toHaveBeenCalledWith("aa"));
+  await vi.waitFor(() => expect(waitForCompletion).toHaveBeenCalledWith("aa", expect.any(Function)));
   await coordinator.clear();
   expect(storage.values[TRAVEL_SYNC_STORAGE_KEY]).toBeUndefined();
   await coordinator.start(["marriott"]);
@@ -427,4 +447,24 @@ it("ignores a cancellation that finishes after a new account's scan", async () =
   finishCancel();
   await cancellation;
   expect(await coordinator.getStatus()).toEqual(completed);
+});
+
+it("rejects a start from another wallet and a late Stop all from a previous batch", async () => {
+  const startProvider = vi.fn(async () => true);
+  let finish!: (result: { succeeded: boolean }) => void;
+  const completion = new Promise<{ succeeded: boolean }>(resolve => { finish = resolve; });
+  const cancelProvider = vi.fn(async () => { finish({ succeeded: false }); });
+  const coordinator = createTravelSyncCoordinator({
+    storage: createStorage(), isProviderId, getCurrentScope: async () => memberScope,
+    startProvider, cancelProvider, waitForCompletion: () => completion,
+  });
+  await expect(coordinator.start(["aa"], { ...memberScope, memberId: "different-member" }))
+    .rejects.toThrow("household_scope_changed");
+  expect(startProvider).not.toHaveBeenCalled();
+  const active = await coordinator.start(["aa"], memberScope);
+  await vi.waitFor(() => expect(startProvider).toHaveBeenCalledOnce());
+  expect(await coordinator.cancel("stale")).toMatchObject({ status: "running" });
+  expect(cancelProvider).not.toHaveBeenCalled();
+  expect(await coordinator.cancel(active.startedAt)).toMatchObject({ status: "cancelled" });
+  expect(cancelProvider).toHaveBeenCalledWith("aa");
 });

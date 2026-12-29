@@ -1,119 +1,159 @@
 import type { OfferOperationCard } from "../lib/offer-operation";
 
-/** Keep choices and focus stable while the background snapshot polls. */
+// A bank can report a count before it supplies the individual offer IDs.
+// Missing rows are neither an empty card nor offers the member deselected.
+export function reviewableOfferCount(card: OfferOperationCard) {
+  if (card.availableCount === 0) return 0;
+  if (card.availableCount == null || !card.offers?.length) return null;
+  return card.offers.length;
+}
+
+/** Per-card choices survive polling, switching cards and late issuer terms. */
 export class OfferReview {
   private choices = new Map<string, Set<string>>();
-  private expanded = new Map<string, boolean>();
-  private rendered = new WeakMap<HTMLElement, string>();
+  private rendered = new WeakMap<HTMLElement, { key: string; fingerprint: string; onChange: () => void }>();
 
   selected(runId: string, card: OfferOperationCard): string[] {
-    return [...(this.choices.get(`${runId}:${card.key}`) ?? card.offers?.map((offer) => offer.id) ?? [])].filter((id) =>
-      card.offers?.some((offer) => offer.id === id),
-    );
+    const choices = this.choices.get(`${runId}:${card.key}`);
+    return (card.offers ?? []).filter(({ id }) => !choices || choices.has(id)).map(({ id }) => id);
   }
 
-  render(
-    host: HTMLElement,
-    runId: string,
-    card: OfferOperationCard,
-    onChange: () => void,
-  ) {
+  clear() {
+    this.choices.clear();
+    this.rendered = new WeakMap();
+  }
+
+  render(host: HTMLElement, runId: string, card: OfferOperationCard, onChange: () => void) {
     const key = `${runId}:${card.key}`;
-    const fingerprint = JSON.stringify([key, card.offers]);
-    if (this.rendered.get(host) === fingerprint) return;
-    this.rendered.set(host, fingerprint);
-    const previousKey = host.dataset.offerReviewKey;
-    const previous = host.querySelector<HTMLDetailsElement>(".offer-review-disclosure");
-    if (previousKey && previous) this.expanded.set(previousKey, previous.open);
-    host.dataset.offerReviewKey = key;
-    host.replaceChildren();
-    if (!card.offers) {
-      host.textContent = "Check again to load the offers before activating.";
+    const fingerprint = JSON.stringify(card.offers);
+    const last = this.rendered.get(host);
+    const sameCard = last?.key === key;
+    if (sameCard && last.fingerprint === fingerprint && host.childElementCount) {
+      // The callback closes over the newest quota and operation snapshot.
+      last.onChange = onChange;
       return;
     }
-    if (!card.offers.length) return;
-    let chosen = this.choices.get(key);
-    if (!chosen) {
-      chosen = new Set(card.offers.map((offer) => offer.id));
-      this.choices.set(key, chosen);
+    const state = { key, fingerprint, onChange };
+    this.rendered.set(host, state);
+    const oldList = host.querySelector(".offer-review-list");
+    const scroll = sameCard ? oldList?.scrollTop ?? 0 : 0;
+    const oldSearch = host.querySelector<HTMLInputElement>(".offer-search");
+    const query = sameCard && (card.offers?.length ?? 0) > 5 ? oldSearch?.value ?? "" : "";
+    const focus = sameCard && host.contains(document.activeElement) ? document.activeElement : null;
+    const focusedTerms = focus instanceof HTMLElement && focus.matches("summary")
+      ? focus.closest(".offer-review-row")?.querySelector("input")?.value : null;
+    const expanded = new Set(sameCard ? Array.from(host.querySelectorAll(".offer-review-row:has(details[open]) input"), input =>
+      input instanceof HTMLInputElement ? input.value : "") : []);
+    host.replaceChildren();
+    const offers = card.offers;
+    if (!offers?.length) return;
+
+    let selected = this.choices.get(key);
+    if (!selected) {
+      selected = new Set(offers.map(({ id }) => id));
+      this.choices.set(key, selected);
     }
-    const selected = chosen;
-    const disclosure = document.createElement("details");
-    disclosure.className = "offer-review-disclosure";
-    disclosure.open = this.expanded.get(key) ?? false;
-    disclosure.addEventListener("toggle", () => this.expanded.set(key, disclosure.open));
-    const summary = document.createElement("summary");
-    summary.className = "offer-review-summary";
-    const title = document.createElement("span");
-    title.textContent = "Choose offers";
+    const chosen = selected;
     const controls = document.createElement("div");
     controls.className = "offer-review-controls";
+    const selectionCount = document.createElement("strong");
+    selectionCount.className = "offer-review-selection-count";
+    selectionCount.setAttribute("aria-live", "polite");
     const selectAll = document.createElement("button");
     selectAll.type = "button";
     selectAll.className = "tool-link-btn";
-    const selectionCount = document.createElement("span");
-    selectionCount.className = "offer-review-selection-count";
-    selectionCount.setAttribute("aria-live", "polite");
-    selectionCount.textContent = `${selected.size} of ${card.offers.length} selected`;
-    const inputs: HTMLInputElement[] = [];
-    const update = () => {
-      selectAll.textContent =
-        selected.size === card.offers?.length
-          ? "Clear selection"
-          : "Select all";
-      selectionCount.textContent = `${selected.size} of ${card.offers?.length ?? 0} selected`;
-      onChange();
-    };
-    selectAll.onclick = () => {
-      const clear = selected.size === card.offers?.length;
-      selected.clear();
-      for (const input of inputs) {
-        input.checked = !clear;
-        if (!clear) selected.add(input.value);
-      }
-      update();
-    };
-    summary.append(title, selectionCount);
-    controls.append(selectAll);
-    disclosure.append(summary, controls);
-    host.append(disclosure);
+    controls.append(selectionCount, selectAll);
     const list = document.createElement("div");
     list.className = "offer-review-list";
-    for (const offer of card.offers) {
+    const items = offers.map((offer) => {
       const row = document.createElement("div");
       row.className = "offer-review-row";
       const label = document.createElement("label");
       const input = document.createElement("input");
       input.type = "checkbox";
+      input.name = "offer";
       input.value = offer.id;
-      input.checked = selected.has(offer.id);
-      inputs.push(input);
-      input.onchange = () => {
-        if (input.checked) selected.add(offer.id);
-        else selected.delete(offer.id);
-        update();
-      };
+      input.checked = chosen.has(offer.id);
       const copy = document.createElement("span");
       const merchant = document.createElement("strong");
       merchant.textContent = offer.name;
-      const value = document.createElement("span");
-      value.textContent = offer.value ?? "See issuer terms for offer details.";
-      copy.append(merchant, value);
+      copy.append(merchant);
+      if (offer.value && offer.value !== offer.name) {
+        const value = document.createElement("span");
+        value.textContent = offer.value;
+        copy.append(value);
+      }
       label.append(input, copy);
-      row.append(label);
       const details = document.createElement("details");
+      details.open = expanded.has(offer.id);
       const summary = document.createElement("summary");
-      summary.textContent = "Details & terms";
+      summary.textContent = "Terms";
+      summary.setAttribute("aria-label", "Terms and details for " + offer.name);
       const text = document.createElement("p");
-      text.textContent =
-        [offer.details, offer.terms].filter(Boolean).join("\n\n") ||
-        "Full terms are available in your issuer’s offer page. Review them before activating.";
+      text.textContent = [offer.details, offer.terms].filter(Boolean).join("\n\n") ||
+        "Review the full terms on your issuer’s offer page before activating.";
       details.append(summary, text);
-      row.append(details);
+      row.append(label, details);
       list.append(row);
+      return { input, row, summary, searchText: [offer.name, offer.value].join(" ").toLowerCase() };
+    });
+    const search = document.createElement("input");
+    search.type = "search";
+    search.className = "offer-search";
+    search.name = "offer-search";
+    search.placeholder = "Search offers";
+    search.setAttribute("aria-label", "Search offers by merchant or reward");
+    search.value = query;
+    const empty = document.createElement("div");
+    empty.className = "offer-search-empty";
+    empty.textContent = "No matches. Try a different merchant or reward.";
+    empty.setAttribute("role", "status");
+    list.append(empty);
+    const updateCount = () => {
+      const count = items.filter(({ input }) => input.checked).length;
+      selectionCount.textContent = count === offers.length && !search.value.trim()
+        ? "All selected"
+        : `${count} of ${offers.length} selected`;
+      const visible = items.filter(({ row }) => !row.hidden);
+      const all = visible.every(({ input }) => input.checked);
+      selectAll.hidden = !visible.length;
+      selectAll.textContent = visible.length === items.length
+        ? all ? "Clear selection" : "Select all"
+        : all ? "Clear matches" : "Select matches";
+      empty.hidden = visible.length > 0;
+    };
+    function filter() {
+      const term = search.value.trim().toLowerCase();
+      for (const item of items) item.row.hidden = !item.searchText.includes(term);
+      updateCount();
     }
-    disclosure.append(list);
-    selectAll.textContent =
-      selected.size === card.offers.length ? "Clear selection" : "Select all";
+    search.oninput = () => { filter(); list.scrollTop = 0; };
+    for (const { input } of items) {
+      input.onchange = () => {
+        if (input.checked) chosen.add(input.value);
+        else chosen.delete(input.value);
+        updateCount();
+        state.onChange();
+      };
+    }
+    selectAll.onclick = () => {
+      const visible = items.filter(({ row }) => !row.hidden);
+      const check = visible.some(({ input }) => !input.checked);
+      for (const { input } of visible) {
+        input.checked = check;
+        if (check) chosen.add(input.value);
+        else chosen.delete(input.value);
+      }
+      updateCount();
+      state.onChange();
+    };
+    if (offers.length > 5) host.append(search);
+    host.append(controls, list);
+    filter();
+    if (focus === oldSearch && oldSearch) search.focus({ preventScroll: true });
+    else if (focus instanceof HTMLInputElement) items.find(({ input }) => input.value === focus.value)?.input.focus({ preventScroll: true });
+    else if (focus instanceof HTMLButtonElement) selectAll.focus({ preventScroll: true });
+    else if (focusedTerms) items.find(({ input }) => input.value === focusedTerms)?.summary.focus({ preventScroll: true });
+    list.scrollTop = scroll;
   }
 }

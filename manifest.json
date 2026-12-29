@@ -3,7 +3,7 @@
   "incognito": "split",
   "name": "nextcard sync",
   "short_name": "nextcard sync",
-  "version": "0.9.11",
+  "version": "1.0.0",
   "description": "Find and add card offers, get shopping reminders, and sync rewards to your nextcard wallet.",
   "permissions": ["storage", "scripting", "sidePanel", "tabs", "alarms"],
   "host_permissions": [],
@@ -46,7 +46,7 @@
   },
   "web_accessible_resources": [
     {
-      "resources": ["src/icons/*.png"],
+      "resources": ["src/icons/*.png", "fonts/nunito-latin.woff2"],
       "matches": ["http://*/*", "https://*/*"]
     }
   ],

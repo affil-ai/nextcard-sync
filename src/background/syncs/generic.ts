@@ -979,6 +979,9 @@ export function createGenericSyncHandlers(options: GenericSyncDeps) {
         result = providerId === "marriott"
           ? await waitForMarriottLoginAndExtract(attemptId, tabId)
           : await waitForGenericLoginAndExtract(providerId, attemptId, tabId);
+      } else if (firstMessage.type === "STATUS_UPDATE" && firstMessage.status === "error") {
+        throw new Error(typeof firstMessage.error === "string"
+          ? firstMessage.error : "Could not read " + definition.name + " rewards");
       } else if (firstMessage.type === "EXTRACTION_DONE") {
         result = firstMessage;
       } else if (firstMessage.type === "ERROR") {

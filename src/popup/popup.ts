@@ -1,4 +1,5 @@
 import "./popup.css";
+import "./sidebar.css";
 import { mountDoorDashProvider } from "./doordash";
 mountDoorDashProvider();
 import { updateBofaOffersSetup, requestBofaOfferCheck, areOtherOfferToolsBusy } from "./app";
