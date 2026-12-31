@@ -567,3 +567,59 @@ it("keeps successful Citi cards reviewable while a failed card has no count or a
     await store.finishReview(started.state.runId);
   } finally { vi.useRealTimers(); }
 });
+
+describe("confirmed Smart assignments", () => {
+  async function review() {
+    const { store, runId } = await readyAmex();
+    const rows = (await store.getSnapshot()).active?.cards.map(card => ({ ...card, availableCount: 2,
+      offers: ["shared", card.key].map(id => ({ id, name: id, terms: null, details: null, value: null })) })) ?? [];
+    await store.patch(runId, { phase: "checking", reviewId: "review" });
+    await store.addReviewFacts(runId, "review", rows[0].key, new Map([["shared", { isNextcardPick: true }]]));
+    await store.markReady(runId, rows);
+    const selected = { "amex-card-1": ["shared"], "amex-card-2": ["amex-card-2"] };
+    return { store, runId, rows, selected, coordinator: createOfferOperationCoordinator(store) };
+  }
+
+  it("accepts facts that arrived before the card listing and ignores responses after refresh", async () => {
+    const { store, runId, rows } = await review();
+    expect((await store.getSnapshot()).active?.cards[0].offers?.[0].evidence?.isNextcardPick).toBe(true);
+    await store.patch(runId, { phase: "checking", reviewId: "next" });
+    await store.markReady(runId, rows);
+    await store.addReviewFacts(runId, "review", rows[0].key, new Map([["shared", { isNextcardPick: true }]]));
+    expect((await store.getSnapshot()).active?.cards[0].offers?.[0].evidence).toBeUndefined();
+  });
+
+  it("rejects changed, duplicate or truncated assignments", async () => {
+    const { runId, selected, coordinator } = await review();
+    const options = { smartReviewId: "review", selectedOfferIdsByCard: selected };
+    const keys = Object.keys(selected);
+    expect(await coordinator.startEnrollment(runId, keys, 1, options)).toMatchObject({ ok: false });
+    expect(await coordinator.startEnrollment(runId, keys, 2, { ...options, smartReviewId: "old" })).toMatchObject({ ok: false });
+    expect(await coordinator.startEnrollment(runId, keys, 2, {
+      ...options, selectedOfferIdsByCard: { ...selected, "amex-card-2": ["shared"] },
+    })).toMatchObject({ ok: false, error: "invalid_offer_selection" });
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("sends only the confirmed plan after a successful recheck, separate from the matching-offers path", async () => {
+    const { store, runId, selected, coordinator } = await review();
+    const options = { smartReviewId: "review", selectedOfferIdsByCard: selected };
+    const keys = Object.keys(selected);
+    expect(await coordinator.startEnrollment(runId, keys, 2, options)).toMatchObject({ error: "selection_changed" });
+    expect((await store.getSnapshot()).active?.phase).toBe("ready_to_add");
+    sendMessage.mockImplementationOnce((_tab, _request, reply) => reply({ planId: "confirmed" }));
+    expect(await coordinator.startEnrollment(runId, keys, 2, options)).toMatchObject({ ok: true });
+    expect(sendMessage.mock.calls.map(call => call[1])).toEqual([
+      { type: "AMEX_OFFERS_VALIDATE_PLAN", runId, reviewId: "review", selection: selected },
+      { type: "AMEX_OFFERS_VALIDATE_PLAN", runId, reviewId: "review", selection: selected },
+      { type: "AMEX_OFFERS_APPLY_PLAN", runId, reviewId: "review", planId: "confirmed" },
+    ]);
+    expect(await coordinator.planIsCurrent(runId, "review", 42)).toBe(true);
+    expect(await coordinator.planIsCurrent(runId, "review", 99)).toBe(false);
+    expect(await coordinator.consumeAssignment(runId, "review", 42, keys[1], "shared")).toBe(false);
+    expect(await coordinator.consumeAssignment(runId, "review", 42, keys[0], "shared")).toBe(true);
+    expect(await coordinator.consumeAssignment(runId, "review", 42, keys[0], "shared")).toBe(false);
+    await store.patch(runId, { cancelled: true });
+    expect(await coordinator.planIsCurrent(runId, "review", 42)).toBe(false);
+  });
+});

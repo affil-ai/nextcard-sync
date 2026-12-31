@@ -119,7 +119,7 @@ function renderStep(focus = false) {
   openButton.hidden = completed || step === PIN || (step === ACTIVATE && sidebarOpen);
   openButton.disabled = (step === OPEN || step === ACTIVATE) && (browserWindowId === undefined || panelOpening);
   setup?.classList.toggle("sidebar-open", sidebarOpen);
-  pointToExtensions(step === PIN && !pinned && !completed && !document.hidden && !setup?.classList.contains("sidebar-left"));
+  pointToExtensions(step === PIN && !pinned && !completed && !document.hidden);
   if (skipButton) {
     skipButton.hidden = step !== PIN || completed;
     skipButton.textContent = pinned ? "Continue" : "Skip for now";
@@ -356,6 +356,15 @@ const onVisibilityChanged = () => {
   if (!document.hidden) void refreshState();
   else pointToExtensions(false);
 };
+function skipFromSidebar(message: unknown, sender: chrome.runtime.MessageSender) {
+  if (step !== PIN || document.hidden || browserWindowId === undefined
+    || sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("src/popup/popup.html")
+    || !message || typeof message !== "object" || !("type" in message)
+    || message.type !== "SKIP_SETUP_PIN" || !("windowId" in message)
+    || message.windowId !== browserWindowId) return;
+  skipButton?.click();
+}
+chrome.runtime.onMessage.addListener(skipFromSidebar);
 chrome.storage.onChanged.addListener(onStorageChanged);
 window.addEventListener("focus", onFocus);
 window.addEventListener("resize", onResize);
@@ -365,6 +374,7 @@ window.addEventListener(
   () => {
     pointToExtensions(false);
     if (refreshTimer) clearInterval(refreshTimer);
+    chrome.runtime.onMessage.removeListener(skipFromSidebar);
     chrome.storage.onChanged.removeListener(onStorageChanged);
     window.removeEventListener("focus", onFocus);
     window.removeEventListener("resize", onResize);

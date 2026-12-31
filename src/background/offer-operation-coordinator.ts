@@ -9,6 +9,9 @@ import {
   type HouseholdOperationScope,
 } from "../lib/household-context";
 import type { OfferOperationStore } from "./offer-operation-store";
+import { validSmartSelection } from "../lib/smart-offers";
+import type { DiscoveryChoice } from "../lib/offer-discovery";
+import type { SignInOffers } from "./sign-in-offers";
 
 const ISSUER_CONFIG: Record<OfferIssuer, {
   url: string;
@@ -153,6 +156,7 @@ function normalizeDiscoveryCards(
           : "";
     if (!rawKey) return [];
     const count = counts[rawKey];
+    const partial = Array.isArray(response.incompleteCardIds) && response.incompleteCardIds.includes(rawKey);
     return [{
       key: rawKey.slice(0, 160),
       name: safeText(card.name, `${issuer} card ${index + 1}`),
@@ -163,7 +167,7 @@ function normalizeDiscoveryCards(
         typeof count === "number" && Number.isFinite(count) && count >= 0
           ? Math.floor(count)
           : null,
-      countStatus: typeof count === "number" ? "complete" : "unknown",
+      countStatus: typeof count === "number" ? (partial ? "partial" : "complete") : "unknown",
       sharedOfferCount: sharedCounts.get(rawKey) ?? null,
       offers: reviewOffers.get(rawKey) ?? null,
     }];
@@ -175,9 +179,13 @@ export function createOfferOperationCoordinator(
   getCurrentScope?: () => Promise<HouseholdOperationScope | null>,
   isLegacyScopeCurrent?: () => Promise<boolean>,
   hasExternalRun?: () => boolean,
+  signInOffers?: SignInOffers,
 ) {
   const runningDiscoveries = new Set<string>();
   let startingRequests = 0;
+  // Consume the exact confirmed assignments once. Losing the worker mid-plan
+  // requires another review, never a retry against a different bank tab.
+  let confirmed: { runId: string; reviewId: string; remaining: Map<string, string> } | undefined;
 
   async function operationScopeIsCurrent(
     scope: HouseholdOperationScope | null,
@@ -191,7 +199,7 @@ export function createOfferOperationCoordinator(
     return householdOperationScopesMatch(scope, currentScope);
   }
 
-  async function discover(issuer: OfferIssuer, runId: string, tabId: number, alreadyLoaded = false) {
+  async function discover(issuer: OfferIssuer, runId: string, tabId: number, alreadyLoaded = false, choice?: DiscoveryChoice) {
     if (runningDiscoveries.has(runId)) return;
     runningDiscoveries.add(runId);
     try {
@@ -223,13 +231,19 @@ export function createOfferOperationCoordinator(
         continue;
       }
 
+      const reviewId = issuer === "amex" || issuer === "chase" ? crypto.randomUUID() : undefined;
       await store.patch(runId, {
+        reviewId,
         phase: attempt === 0 ? "checking" : "waiting_for_login",
         error: null,
       });
+      const bind = issuer === "amex" || issuer === "chase"
+        ? await signInOffers?.manualCheck(issuer, tabId, choice).catch(() => undefined)
+        : undefined;
       const response = await sendTabMessage(tabId, {
         type: config.discoverMessage,
         runId,
+        ...(reviewId ? { reviewId } : {}),
       });
       if (response?.redirectUrl && typeof response.redirectUrl === "string") {
         await chrome.tabs.update(tabId, { url: response.redirectUrl });
@@ -262,7 +276,10 @@ export function createOfferOperationCoordinator(
             error: null,
           });
         } else {
-          await store.markReady(runId, cards);
+          const ready = await store.markReady(runId, cards);
+          if (ready && bind && await operationScopeIsCurrent(ready.scope)) {
+            await bind(cards).catch(() => {});
+          }
         }
         return;
       }
@@ -300,7 +317,7 @@ export function createOfferOperationCoordinator(
     }
   }
 
-  async function startCheck(issuer: OfferIssuer) {
+  async function startCheck(issuer: OfferIssuer, choice?: DiscoveryChoice) {
     if (hasExternalRun?.()) return { ok: false, error: "another_offer_run_active" };
     startingRequests++;
     try {
@@ -337,7 +354,7 @@ export function createOfferOperationCoordinator(
           phase: ready ? "checking" : "waiting_for_login",
           ownedTabId: tab.id,
         });
-        void discover(issuer, result.state.runId, tab.id, ready);
+        void discover(issuer, result.state.runId, tab.id, ready, choice);
         return {
           ok: true as const,
           state: (await store.getSnapshot()).active ?? result.state,
@@ -360,6 +377,7 @@ export function createOfferOperationCoordinator(
       addMatchingOffersAcrossCards?: boolean;
       maxOffers?: number | null;
       selectedOfferIdsByCard?: Record<string, string[]> | null;
+      smartReviewId?: string;
     } = {},
   ) {
     if (hasExternalRun?.()) return { ok: false, error: "another_offer_run_active" };
@@ -386,6 +404,7 @@ export function createOfferOperationCoordinator(
       if (!selectedCard) return { ok: false as const, error: "invalid_card_selection" };
       if (
         active.issuer === "amex"
+        && !options.smartReviewId
         && selectedCardKeys.length > 1
         && options.addMatchingOffersAcrossCards !== true
       ) {
@@ -402,6 +421,23 @@ export function createOfferOperationCoordinator(
           });
         const selectedCount = Object.values(selection).reduce((sum, ids) => sum + ids.length, 0);
         if (!valid || total == null || total <= 0 || total > selectedCount || options.addMatchingOffersAcrossCards) return { ok: false as const, error: "invalid_offer_selection" };
+      }
+      const smartReviewId = options.smartReviewId;
+      let planId: string | undefined;
+      if (smartReviewId !== undefined) {
+        if (!smartReviewId || active.issuer !== "amex" || smartReviewId !== active.reviewId
+          || active.phase !== "ready_to_add" || !selection || !validSmartSelection(active.cards, selection, total)
+          || options.maxOffers != null && options.maxOffers < (total ?? 0)) {
+          return { ok: false as const, error: "invalid_offer_selection" };
+        }
+        const checked = await sendTabMessage(active.ownedTabId, {
+          type: "AMEX_OFFERS_VALIDATE_PLAN", runId, reviewId: smartReviewId, selection,
+        });
+        if (typeof checked?.planId !== "string" || !checked.planId
+          || !await operationScopeIsCurrent(active.scope)) {
+          return { ok: false as const, error: "selection_changed" };
+        }
+        planId = checked.planId;
       }
       let sharedPreflightId: string | null = null;
       const addMatchingOffersAcrossCards =
@@ -427,7 +463,7 @@ export function createOfferOperationCoordinator(
         }
         sharedPreflightId = preflight.preflightId;
       }
-      const transitioned = await store.beginEnrollment(runId, selectedCardKeys, total);
+      const transitioned = await store.beginEnrollment(runId, selectedCardKeys, total, smartReviewId);
       if (!transitioned.ok) return transitioned;
 
       if (!await operationScopeIsCurrent(active.scope)) {
@@ -440,7 +476,13 @@ export function createOfferOperationCoordinator(
 
       const config = ISSUER_CONFIG[active.issuer];
       if (!config.runMessage) return { ok: false as const, error: "enrollment_not_supported" };
-      const response = await sendTabMessage(active.ownedTabId, {
+      confirmed = planId && smartReviewId && selection ? {
+        runId, reviewId: smartReviewId,
+        remaining: new Map(Object.entries(selection).flatMap(([card, ids]) => ids.map((id): [string, string] => [id, card]))),
+      } : undefined;
+      const response = await sendTabMessage(active.ownedTabId, planId ? {
+        type: "AMEX_OFFERS_APPLY_PLAN", runId, reviewId: smartReviewId, planId,
+      } : {
         type: config.runMessage,
         runId,
         cardId: selectedKey,
@@ -474,6 +516,19 @@ export function createOfferOperationCoordinator(
       }
       return transitioned;
     } finally { startingRequests--; }
+  }
+
+  async function planIsCurrent(runId: string, reviewId: string, tabId: number) {
+    const active = await store.getActiveRun("amex", runId);
+    return Boolean(active && active.phase === "adding" && !active.cancelled
+      && active.ownedTabId === tabId && active.reviewId === reviewId
+      && await operationScopeIsCurrent(active.scope));
+  }
+
+  async function consumeAssignment(runId: string, reviewId: string, tabId: number, cardId: string, offerId: string) {
+    if (!await planIsCurrent(runId, reviewId, tabId) || !confirmed || confirmed.runId !== runId
+      || confirmed.reviewId !== reviewId || confirmed.remaining.get(offerId) !== cardId) return false;
+    return confirmed.remaining.delete(offerId);
   }
 
   async function refreshCheck(runId: string) {
@@ -550,6 +605,7 @@ export function createOfferOperationCoordinator(
     startCheck,
     refreshCheck,
     startEnrollment,
+    planIsCurrent, consumeAssignment,
     cancel,
     clearAccountState,
     resume,

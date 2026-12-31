@@ -10,6 +10,7 @@
  */
 
 import type { NextCardAuth } from "./types";
+import { discoveryKeyPrefix } from "./offer-discovery";
 import { REWARDS_SUMMARIES_STORAGE_KEY } from "./rewards-summary";
 import { ANALYTICS_STORAGE_KEY } from "./analytics";
 
@@ -70,6 +71,7 @@ export async function clearAuth(expectedGeneration?: number): Promise<void> {
     || key === "pendingTab"
     || key.startsWith("nextcard_doordash_provider_view_")
     || key.startsWith("provider_")
+    || key.startsWith(discoveryKeyPrefix)
     || key.startsWith("rewards_summaries_v2::")
     || key.startsWith("offerUrlCache::")
     || key.startsWith("detectedOfferUrlCache::")

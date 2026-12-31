@@ -6,8 +6,8 @@
 ## Release build
 
 Run `pnpm typecheck`, `pnpm test`, `pnpm build`, then `pnpm verify:artifact`.
-Package the contents of `dist` as `nextcard-sync-1.0.0.zip`, with `manifest.json` at the ZIP root.
-Load `dist` or the extracted release ZIP in Chrome and check that the version is **1.0.0**.
+Package the contents of `dist` as `nextcard-sync-1.0.1.zip`, with `manifest.json` at the ZIP root.
+Load `dist` or the extracted release ZIP in Chrome and check that the version is **1.0.1**.
 Do not upload the source directory or `dist-dev` to the Chrome Web Store.
 A GitHub release does not publish a Chrome Web Store release.
 
@@ -15,7 +15,11 @@ nextcard sync helps you find and add eligible card offers, get reminders while y
 
 ## Card offers
 
-Check supported Chase, American Express, and Citi cards for eligible offers, review the card-specific results, and explicitly choose which offers to add. Capital One shopping offers can be found and saved for tracking. The extension never stores issuer passwords or verification codes.
+Check supported Chase, American Express, and Citi cards for eligible offers, review the card-specific results, and explicitly choose which offers to add. Capital One shopping offers can be found and saved for tracking. The extension never collects bank credentials or stores issuer passwords or verification codes.
+
+Where supported, you can opt in to automatic offer discovery for a verified issuer login and nextcard profile. After sign-in, the extension runs a read-only check that saves available and already activated offers to nextcard and can show occasional reminders for new nextcard picks. Offers are activated only after you review and confirm them. You can mute reminders independently, or turn automatic checks off in settings to cancel pending automatic saves and reminders while keeping manual checks available. A change to the set of cards requires a new manual check and opt-in.
+
+For American Express offer review, **One card** is the default. **Smart** suggests eligible cards using verified evidence or asks you to choose, and supports reviewing by card, changing cards, skipping, and stepping through offers one by one before confirmation. Smart rechecks each selection before submitting it and stops if Amex cannot confirm the result.
 
 ## Supported providers
 
@@ -41,14 +45,16 @@ Check supported Chase, American Express, and Citi cards for eligible offers, rev
 
 ## Privacy & security
 
-- We never see or store your login credentials
+- We never collect, see, or store your bank or provider login credentials
+- Local one-way identifiers handle offer deduplication and verified login-to-profile binding
 - Data is read from the page only after you sign in
 - All data is transmitted securely to your nextcard account
-- No background tracking — syncs only when you initiate
+- Syncs and manual checks run when you start them, and opt-in sign-in offer discovery runs read-only where supported for a verified login and profile
+- Offers are added only after you confirm them, and you can turn discovery off or mute occasional reminders independently in settings
 
 ## Tools
 
-The extension also includes offer enrollment and offer discovery tools for supported credit card providers — it finds available merchant offers across your cards and helps you add or track them automatically.
+The extension also includes offer discovery and offer enrollment tools for supported credit card providers. You can check for available and already activated offers manually or through opt-in read-only sign-in discovery where supported, review results, and add only the offers you confirm.
 
 ## Install
 

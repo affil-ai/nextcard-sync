@@ -32,6 +32,9 @@ beforeEach(() => {
     windows: { getCurrent: vi.fn().mockResolvedValue({ id: 42 }) },
     sidePanel: { open },
     runtime: {
+      onMessage: { addListener: vi.fn(), removeListener: vi.fn() },
+      id: "test",
+      getURL: (path: string) => path,
       getManifest: () => ({ name: "nextcard sync", version: "1.0.0" }),
       sendMessage,
     },
@@ -76,6 +79,16 @@ async function openAndReachPin() {
 }
 
 describe("guided install setup", () => {
+  it("accepts a skip only from the setup sidebar in this window", async () => {
+    await openAndReachPin();
+    const listener = vi.mocked(chrome.runtime.onMessage.addListener).mock.calls[0][0];
+    const sender = { id: "test", url: "src/popup/popup.html" };
+    listener({ type: "SKIP_SETUP_PIN", windowId: 41 }, sender, vi.fn());
+    expectStep("pin");
+    listener({ type: "SKIP_SETUP_PIN", windowId: 42 }, sender, vi.fn());
+    expectStep("sign-in");
+  });
+
   it("opens the sidebar from the first gesture and never asks for it again while it stays open", async () => {
     await load();
     expectStep("open");

@@ -9,6 +9,7 @@
  */
 
 import { z } from "zod";
+import { offerEvidence, type OfferEvidence } from "./offer-selection";
 import { portalActionSchema } from "../providers/bofa-offers";
 import { countActiveOffers, type OfferCounts } from "./offer-counts";
 import { getAuth, getAuthGeneration } from "./auth";
@@ -27,6 +28,9 @@ const OFFER_SAVE_TIMEOUT_MS = 20_000;
 async function fetchOfferSave(url: string, init: RequestInit) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), OFFER_SAVE_TIMEOUT_MS);
+  const cancel = () => controller.abort();
+  if (init.signal?.aborted) cancel();
+  init.signal?.addEventListener("abort", cancel, { once: true });
   try {
     const response = await fetch(url, { ...init, signal: controller.signal });
     const body: unknown = await response.json().catch((error: unknown) => {
@@ -39,6 +43,7 @@ async function fetchOfferSave(url: string, init: RequestInit) {
     throw error;
   } finally {
     clearTimeout(timeout);
+    init.signal?.removeEventListener("abort", cancel);
   }
 }
 
@@ -695,8 +700,26 @@ async function retryPendingEnrolledOfferSyncs(
   }
 }
 
+type ReviewEvidence = Map<string, OfferEvidence>;
+const reviewFacts = z.array(offerEvidence.extend({ issuerOfferId: z.string().min(1) }));
+
+// Earlier servers acknowledge every row but have no editorial/rewards data.
+// Never infer picks from merchant names or accept a partial modern receipt.
+const legacyReceipt = z.object({
+  inserted: z.number().int().nonnegative(), updated: z.number().int().nonnegative(),
+  debug: z.object({ observedDetected: z.number(), observedEnrolled: z.number(), skippedAlreadyEnrolled: z.literal(0) }),
+  review: z.undefined(),
+});
+
+export interface AutomaticSave {
+  current: () => Promise<boolean>;
+  signal: AbortSignal;
+}
+
 async function postDetectedOfferSync(
   payload: DetectedOfferSyncPayload,
+  evidence?: ReviewEvidence,
+  automatic?: AutomaticSave,
 ): Promise<{ ok: boolean; error: string | null }> {
   const auth = await getAuth();
   if (!auth) return { ok: false, error: "Not signed in to NextCard" };
@@ -724,12 +747,16 @@ async function postDetectedOfferSync(
     for (const offset of chunkOffsets) {
       const offers = payload.offers.slice(offset, offset + DETECTED_OFFER_SYNC_CHUNK_SIZE);
       const isLastChunk = offset + DETECTED_OFFER_SYNC_CHUNK_SIZE >= payload.offers.length;
+      if (automatic && (!await automatic.current() || automatic.signal.aborted)) {
+        return { ok: false, error: "stale_offer_operation" };
+      }
       const { response, body } = await fetchOfferSave(endpoint, {
+        signal: automatic?.signal,
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${auth.token}`,
-        "X-Nextcard-Offer-Sources": "portal",
+          "X-Nextcard-Offer-Sources": "portal",
           ...(payload.scope
             ? {
                 "X-Nextcard-Extension-Version": chrome.runtime.getManifest().version,
@@ -748,14 +775,18 @@ async function postDetectedOfferSync(
             : {}),
           accountCardIds,
           issuerCardId: issuerCardKey,
-          legacyIssuerCardId: getLegacyIssuerCardId(payload.issuerCardId),
+          legacyIssuerCardId: automatic ? undefined : getLegacyIssuerCardId(payload.issuerCardId),
           offers,
           // The full URL map can exceed Convex's read limit for users with a
           // large offer history. Detected offers are still persisted; the map
           // is refreshed separately on extension startup.
           skipOfferMap: true,
+          includeReview: evidence ? true : undefined,
+          automatic: automatic ? true : undefined,
           snapshot: payload.snapshot,
-          reconcileSnapshot: isLastChunk && payload.snapshot?.complete === true,
+          // A later card can still fail in a background check. Only manual
+          // checks use missing rows to reconcile prior observations.
+          reconcileSnapshot: !automatic && isLastChunk && payload.snapshot?.complete === true,
         }),
       });
 
@@ -770,6 +801,28 @@ async function postDetectedOfferSync(
         return { ok: false, error };
       }
 
+      if (automatic && (!body || typeof body !== "object" || !("ok" in body) || body.ok !== true)) {
+        return { ok: false, error: "invalid_response" };
+      }
+      if (typeof body === "object" && body) {
+        if (automatic && "staleSnapshot" in body && body.staleSnapshot) {
+          return { ok: false, error: "stale_offer_operation" };
+        }
+        if (evidence && "review" in body) {
+          const result = reviewFacts.safeParse(body.review);
+          if (result.success) for (const { issuerOfferId, ...facts } of result.data) {
+            if (offers.some(o => o.issuerOfferId === issuerOfferId)) evidence.set(issuerOfferId, facts);
+          }
+        }
+      }
+      if (automatic && offers.some(offer => offer.status === "detected" && !evidence?.has(offer.issuerOfferId))) {
+        const saved = legacyReceipt.safeParse(body).data;
+        const enrolled = offers.filter(offer => offer.status === "enrolled").length;
+        if (!saved || saved.inserted + saved.updated !== offers.length || saved.debug.observedEnrolled !== enrolled
+          || saved.debug.observedDetected !== offers.length - enrolled) {
+          return { ok: false, error: "incomplete_offer_snapshot" };
+        }
+      }
       const debug = (body as Record<string, unknown>).debug;
       if (debug) {
         console.info("[NextCard Detected Offers] chunk summary:", {
@@ -794,9 +847,10 @@ async function postDetectedOfferSync(
 
 async function runDetectedOfferSync(
   payload: DetectedOfferSyncPayload,
+  evidence?: ReviewEvidence,
 ): Promise<OfferSyncStatus> {
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
-    const result = await postDetectedOfferSync(payload);
+    const result = await postDetectedOfferSync(payload, evidence);
     if (result.ok) return "saved";
 
     const isAuthFailure = result.error?.includes("token")
@@ -816,8 +870,22 @@ async function runDetectedOfferSync(
  */
 export function syncDetectedOffersToNextCard(
   payload: DetectedOfferSyncPayload,
+  evidence?: ReviewEvidence,
 ): Promise<OfferSyncStatus> {
-  return enqueueDetectedOfferTask(() => runDetectedOfferSync(payload));
+  return enqueueDetectedOfferTask(() => runDetectedOfferSync(payload, evidence));
+}
+
+// Automatic observations are bound to this login. They never enter the
+// durable manual retry queue or get replayed after sign-out or revocation.
+export function saveAutomaticOffers(
+  payload: DetectedOfferSyncPayload,
+  evidence: ReviewEvidence,
+  guard: AutomaticSave,
+) {
+  return enqueueDetectedOfferTask(async () => {
+    if (guard.signal.aborted || !await guard.current()) return false;
+    return (await postDetectedOfferSync(payload, evidence, guard)).ok;
+  });
 }
 
 async function runPendingDetectedOfferSyncs(

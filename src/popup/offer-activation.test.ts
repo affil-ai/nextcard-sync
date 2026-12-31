@@ -677,3 +677,54 @@ it.each(["confirm", "skip"])("routes a travel owner check to the displayed opera
   await vi.waitFor(() => expect(document.getElementById("householdSyncConfirmation")?.hidden).toBe(true));
   expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "CANCEL_TRAVEL_SYNC" }));
 });
+
+it.each([
+  { issuer: "chase", enabled: false, agreed: false },
+  { issuer: "amex", enabled: true, agreed: false },
+  { issuer: "chase", enabled: true, agreed: true },
+])("offers one optional sign-in checkbox for $issuer, automatic=$enabled, prior consent=$agreed", async ({ issuer, enabled, agreed }) => {
+  vi.resetModules();
+  vi.useFakeTimers();
+  document.documentElement.innerHTML = readFileSync(process.cwd() + "/src/popup/popup.html", "utf8");
+  const sendMessage = vi.fn(async (message: Record<string, unknown>) => {
+    switch (message.type) {
+      case "GET_AUTH_STATE": return { token: "test", email: "owner@example.com", signedInAt: "test" };
+      case "GET_EXTENSION_PROFILE": return { accountLevel: "pro", offersFirstUiEnabled: true };
+      case "GET_OFFER_OPERATION_STATUS": return { active: null, history: {} };
+      case "GET_OFFER_DISCOVERY": return { profile: "owner", muted: false,
+        banks: [{ issuer, asked: false, supported: true, enabled: false }] };
+      case "RECORD_CONSENT": return { ok: true };
+      case "START_OFFER_CHECK": return { ok: true, state: { runId: "check" } };
+      default: return null;
+    }
+  });
+  vi.stubGlobal("chrome", {
+    runtime: { sendMessage, onMessage: { addListener() {} }, getManifest: () => ({ version: "0.9.11" }), getURL: (path: string) => path },
+    storage: { local: { get: async () => ({ disclosureAccepted: true, consentGiven: true, offerConsentVersion: agreed ? 100 : 0 }),
+      set: async () => {}, remove: async () => {} }, onChanged: { addListener() {}, removeListener() {} } },
+    tabs: { create: vi.fn(), query: async () => [] }, windows: { getCurrent: async () => ({ id: 1 }) },
+  });
+  await import("./app");
+  await vi.waitFor(() => expect(document.getElementById("signInOfferSettings")?.hidden).toBe(false));
+  const open = document.getElementById(issuer + "OffersDiscoverBtn");
+  open?.click();
+  const modal = document.getElementById("consentModal");
+  expect(modal?.classList.contains("visible")).toBe(true);
+  expect(modal?.querySelectorAll('label:not([hidden]) input[type="checkbox"]')).toHaveLength(1);
+  expect(modal?.querySelector("#consentCheckbox")).toMatchObject({ disabled: true });
+  expect(modal?.querySelector("#consentContinueBtn")).toMatchObject({ disabled: false });
+  expect(modal?.querySelector("#checkOffersAtLogin")).toMatchObject({ checked: false });
+  modal?.querySelector<HTMLInputElement>("#checkOffersAtLogin")?.click();
+  document.getElementById("consentCancelBtn")?.click();
+  expect(sendMessage.mock.calls.some(([m]) => m.type === "RECORD_CONSENT" || m.type === "START_OFFER_CHECK")).toBe(false);
+  open?.click();
+  const option = modal?.querySelector<HTMLInputElement>("#checkOffersAtLogin");
+  expect(option?.checked).toBe(false);
+  if (enabled) option?.click();
+  document.getElementById("consentContinueBtn")?.click();
+  await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith({
+    type: "START_OFFER_CHECK", issuer, discovery: { profile: "owner", enabled },
+  }));
+  expect(sendMessage.mock.calls.filter(([m]) => m.type === "RECORD_CONSENT")).toHaveLength(agreed ? 0 : 1);
+  expect(sendMessage.mock.calls.some(([m]) => m.type === "START_OFFER_ENROLLMENT")).toBe(false);
+});

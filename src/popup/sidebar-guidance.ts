@@ -18,6 +18,14 @@ export function listenForGuidance(isGuiding: (operation: Operation) => boolean) 
     guideTab = undefined;
     cue.hidden = true;
   }
+  document.getElementById("skipSidebarPin")?.addEventListener("click", () => {
+    if (guideTab === undefined || windowId === undefined || cue?.hidden) return;
+    void chrome.runtime.sendMessage({ type: "SKIP_SETUP_PIN", windowId }).catch(() => {});
+    clearCue(guideTab);
+  });
+  chrome.tabs?.onUpdated?.addListener((id, change) => {
+    if (change.url && change.url !== chrome.runtime.getURL(WELCOME_PAGE_PATH)) clearCue(id);
+  });
   chrome.tabs?.onRemoved?.addListener(clearCue);
   chrome.tabs?.onActivated?.addListener((active) => {
     if (guideTab !== undefined && active.windowId === windowId && active.tabId !== guideTab) clearCue(guideTab);

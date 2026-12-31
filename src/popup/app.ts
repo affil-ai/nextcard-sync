@@ -3,11 +3,16 @@ import { isOffersSetupIssuer } from "./offers-setup";
 import { chaseBonusCardDigits, describeChaseBonuses, type ChaseBonusResult } from "../contracts/chase-bonus";
 import { FREE_MONTHLY_OFFER_ACTIVATION_LIMIT } from "../lib/offer-activation-usage";
 import { offerCountsSchema, type OfferCounts } from "../lib/offer-counts";
+import { AmexReview, type ConfirmedOffers } from "./amex-review";
 import { OfferReview, reviewableOfferCount } from "./offer-review";
 import { renderOfferCardLabel, renderOfferPicker } from "./offer-picker";
+import type { DiscoveryChoice, DiscoveryIssuer } from "../lib/offer-discovery";
+import { discoveryKeyPrefix } from "../lib/offer-discovery";
+import { discoveryInvitation, renderDiscoverySettings, resetDiscoverySettings } from "./sign-in-offers";
 import { forwardAnalyticsError, installGlobalErrorReporting } from "../lib/analytics-events";
 installGlobalErrorReporting(window, "popup", forwardAnalyticsError);
 const offerReview = new OfferReview();
+const amexReview = new AmexReview(offerReview);
 import { WELCOME_PAGE_PATH } from "../lib/welcome";
 import { openDashboard } from "../lib/dashboard-navigation";
 import { listenForGuidance } from "./sidebar-guidance";
@@ -265,6 +270,7 @@ async function refreshHouseholdUi() {
     isHouseholdPopupState(response) ? response.selectedMemberId : null,
   );
   refreshActiveOfferCounts();
+  if (offersFirstUiEnabled) void renderDiscoverySettings(enableSignInChecks);
   primaryWallet = isHouseholdPopupState(response)
     && (response.context.members.some((member) => member.id === response.selectedMemberId && member.isPrimary)
       || !response.context.householdActivated && !response.selectedMemberId);
@@ -698,6 +704,7 @@ function renderOfferWritesUnavailable() {
 async function beginTrackedOfferCheck(
   issuer: OfferIssuer,
   action: () => void,
+  discovery?: DiscoveryChoice,
 ) {
   if (!householdOfferWritesEnabled) {
     renderOfferWritesUnavailable();
@@ -747,6 +754,7 @@ async function beginTrackedOfferCheck(
   const response = await chrome.runtime.sendMessage({
     type: "START_OFFER_CHECK",
     issuer,
+    ...(discovery ? { discovery } : {}),
   }).catch(() => null) as {
     ok?: boolean;
     busy?: OfferIssuer;
@@ -778,8 +786,15 @@ async function beginTrackedOfferCheck(
   void refreshOfferOperationUi();
 }
 
-function requestOfferCheck(issuer: OffersSetupIssuer, action: () => void) {
-  const execute = () => {
+function enableSignInChecks(issuer: DiscoveryIssuer) {
+  requestOfferCheck(issuer, () => {}, true);
+}
+
+function requestOfferCheck(issuer: OffersSetupIssuer, action: () => void, fromSettings = false) {
+  const revision = walletRevision;
+  const invitation = offersFirstUiEnabled ? discoveryInvitation(issuer, fromSettings) : undefined;
+  const execute = (discovery?: DiscoveryChoice) => {
+    if (revision !== walletRevision || householdSwitchInFlight) return;
     document.getElementById("offersSetupMilestone")?.setAttribute("hidden", "");
     if (!householdOfferWritesEnabled) { renderOfferWritesUnavailable(); return; }
     const bofaBusy = isBofaOffersBusy();
@@ -788,9 +803,10 @@ function requestOfferCheck(issuer: OffersSetupIssuer, action: () => void) {
       renderOfferActivityMessage("Finish or stop the current check first", "Only one offer check can run at a time.");
       return;
     }
-    if (issuer === "bofa") action(); else void beginTrackedOfferCheck(issuer, action);
+    if (issuer === "bofa") action(); else void beginTrackedOfferCheck(issuer, action, discovery);
   };
-  if (offerConsentVersion >= CURRENT_OFFER_CONSENT_VERSION) {
+  const agreed = offerConsentVersion >= CURRENT_OFFER_CONSENT_VERSION;
+  if (agreed && !invitation) {
     execute();
     return;
   }
@@ -798,7 +814,11 @@ function requestOfferCheck(issuer: OffersSetupIssuer, action: () => void) {
   const issuerName = issuer === "bofa" ? "Bank of America" : offerIssuerNames[issuer];
   consentController.requestAction(
     () => {
+      const checkbox = document.getElementById("checkOffersAtLogin");
+      const discovery = invitation ? { profile: invitation.profile, enabled: checkbox instanceof HTMLInputElement && checkbox.checked } : undefined;
+      if (agreed) return execute(discovery);
       void recordOfferConsent().then((recorded) => {
+        if (revision !== walletRevision) return;
         if (!recorded) {
           renderOfferActivityMessage(
             "Couldn’t save your permission",
@@ -810,18 +830,20 @@ function requestOfferCheck(issuer: OffersSetupIssuer, action: () => void) {
         void chrome.storage.local.set({
           offerConsentVersion: CURRENT_OFFER_CONSENT_VERSION,
         });
-        execute();
+        execute(discovery);
       });
     },
     {
+      consentViaButton: Boolean(invitation),
       title: `Check ${issuerName} offers?`,
       body: `
         <p><strong>${issuer === "bofa" ? "nextcard will read offers available in your signed-in Bank of America deals portal." : `nextcard will read card names and offers visible in your signed-in ${issuerName} account.`}</strong></p>
-        <p>Detected offer details are saved to your nextcard account so they can be tracked and used for shopping reminders. Nothing will be added to ${issuerName} until you confirm.</p>
+        <p>nextcard saves available and activated offers to this profile for tracking and shopping reminders. You always confirm before activating offers.</p>
         <p>We never store your ${issuerName} password or verification codes.</p>
+        ${invitation ? `<label class="onboarding-check-row automatic-check"><input id="checkOffersAtLogin" type="checkbox" /><span>Automatically check for offers when I sign in to ${invitation.name}<small>Optional. We’ll refresh saved offers and occasionally remind you about new nextcard picks. Turn off checks or mute reminders in account settings.</small></span></label>` : ""}
         <p><a href="https://www.nextcard.com/privacy/nextcard-sync" target="_blank" rel="noopener noreferrer">Privacy Policy</a></p>
       `,
-      continueLabel: `Agree & open ${issuerName}`,
+      continueLabel: agreed ? `Check ${issuerName} offers` : `Agree & open ${issuerName}`,
     },
   );
 }
@@ -830,7 +852,7 @@ async function startTrackedEnrollment(
   issuer: OfferIssuer,
   selectedCardKeys: string[],
   total: number | null,
-  options: { addMatchingOffersAcrossCards?: boolean; selectedOfferIdsByCard?: Record<string, string[]>; runId?: string } = {},
+  options: { addMatchingOffersAcrossCards?: boolean; selectedOfferIdsByCard?: Record<string, string[]>; runId?: string; smartReviewId?: string } = {},
 ): Promise<"started" | "limit_reached" | "writes_disabled" | "failed"> {
   if (!householdOfferWritesEnabled || householdSwitchInFlight) {
     renderOfferWritesUnavailable();
@@ -845,6 +867,7 @@ async function startTrackedEnrollment(
     total,
     addMatchingOffersAcrossCards: options.addMatchingOffersAcrossCards === true,
     selectedOfferIdsByCard: options.selectedOfferIdsByCard,
+    ...(options.smartReviewId ? { smartReviewId: options.smartReviewId } : {}),
   }).catch(() => null) as {
     ok?: boolean;
     error?: string;
@@ -1073,6 +1096,27 @@ function showAmexMultiEnrollDisclaimer(button: HTMLButtonElement) {
   checkbox.focus();
 }
 
+function submitConfirmedOffers(request: ConfirmedOffers) {
+  if (submittingRunId || householdSwitchInFlight || latestOfferSnapshot.active?.runId !== request.runId) return;
+  if (request.smartReviewId && request.smartReviewId !== latestOfferSnapshot.active.reviewId) return;
+  const revision = walletRevision;
+  submittingRunId = request.runId;
+  renderBackgroundOwnedIssuerState(latestOfferSnapshot);
+  void startTrackedEnrollment(request.issuer, request.keys, request.total, {
+    runId: request.runId, selectedOfferIdsByCard: request.ids, smartReviewId: request.smartReviewId,
+  }).then(async result => {
+    if (revision !== walletRevision) return;
+    if (result === "failed") renderOfferActivityMessage(
+      "Check again before adding offers", "The issuer session or selected offers may have changed.",
+    );
+    if (result !== "writes_disabled") await refreshOfferOperationUi();
+  }).finally(() => {
+    if (revision !== walletRevision) return;
+    submittingRunId = null;
+    renderBackgroundOwnedIssuerState(latestOfferSnapshot);
+  });
+}
+
 function confirmOfferEnrollment(button: HTMLButtonElement) {
   const modal = document.getElementById("offerConfirmModal");
   const title = document.getElementById("offerConfirmTitle");
@@ -1125,9 +1169,9 @@ function confirmOfferEnrollment(button: HTMLButtonElement) {
   const issuer: OfferIssuer = button.id.startsWith("chase") ? "chase" : button.id.startsWith("amex") ? "amex" : "citi";
   const state = latestOfferSnapshot.active;
   const selectedCards = state?.issuer === issuer ? state.cards.filter((card) => config.bulk
-    ? offerReview.selected(state.runId, card).length > 0 : card.key === select?.value) : [];
-  const ids = Object.fromEntries(selectedCards.map((card) => [card.key, offerReview.selected(state?.runId ?? "", card)]));
-  const frozenRequest = state && state.issuer === issuer ? {
+    ? offerReview.selected(state.reviewId ?? state.runId, card).length > 0 : card.key === select?.value) : [];
+  const ids = Object.fromEntries(selectedCards.map((card) => [card.key, offerReview.selected(state?.reviewId ?? state?.runId ?? "", card)]));
+  const frozenRequest: ConfirmedOffers | null = state && state.issuer === issuer ? {
     issuer, runId: state.runId, keys: selectedCards.map((card) => card.key), ids, total: Number(count),
   } : null;
   const amexShared =
@@ -1191,23 +1235,7 @@ function confirmOfferEnrollment(button: HTMLButtonElement) {
   continueButton.onclick = () => {
     closeOfferConfirmation({ restoreFocus: false });
     if (offersFirstUiEnabled) {
-      if (!frozenRequest || submittingRunId || householdSwitchInFlight) return;
-      const revision = walletRevision;
-      submittingRunId = frozenRequest.runId;
-      renderBackgroundOwnedIssuerState(latestOfferSnapshot);
-      void startTrackedEnrollment(frozenRequest.issuer, frozenRequest.keys, frozenRequest.total, {
-        runId: frozenRequest.runId, selectedOfferIdsByCard: frozenRequest.ids,
-      }).then(async (result) => {
-        if (revision !== walletRevision) return;
-        if (result === "failed") renderOfferActivityMessage(
-          "Check again before adding offers", "The issuer session or selected card is no longer available.",
-        );
-        if (result !== "writes_disabled") await refreshOfferOperationUi();
-      }).finally(() => {
-        if (revision !== walletRevision) return;
-        submittingRunId = null;
-        renderBackgroundOwnedIssuerState(latestOfferSnapshot);
-      });
+      if (frozenRequest) submitConfirmedOffers(frozenRequest);
       return;
     }
     button.dataset.confirmed = "true";
@@ -3152,6 +3180,7 @@ function issuerHasInlineActivationProgress(issuer: OfferIssuer) {
 // has both outcomes, so legacy completion events never switch this view.
 function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
   if (!offersFirstUiEnabled) return;
+  if (snapshot.active?.issuer !== "amex" || snapshot.active.phase !== "ready_to_add") amexReview.clear();
   for (const issuer of ["chase", "amex", "citi"] as const) {
     const state = snapshot.active?.issuer === issuer
       ? snapshot.active
@@ -3207,11 +3236,12 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
     }
 
     const select = document.getElementById(`${issuer}OffersCardSelect`) as HTMLSelectElement | null;
+    const reviewKey = state.reviewId ?? state.runId;
     if (select && targetPanel === "Ready") {
       const nav = container?.querySelector(".review-nav");
       const refresh = document.getElementById(`${issuer}OffersRefreshBtn`);
       if (nav && refresh && !nav.contains(refresh)) nav.prepend(refresh);
-      renderOfferPicker(issuer, select, state.cards, state.runId, offerReview);
+      renderOfferPicker(issuer, select, state.cards, reviewKey, offerReview);
     }
     const loading = document.getElementById(`${issuer}OffersLoadingText`);
     if (loading && targetPanel === "Loading") {
@@ -3238,9 +3268,13 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
       }
       const reviewHost = document.getElementById(`${issuer}OffersReview`);
       const availableCount = selected ? reviewableOfferCount(selected) : null;
-      if (reviewHost && selected && availableCount) offerReview.render(reviewHost, state.runId, selected, updateSelection);
+      if (issuer === "amex") {
+        amexReview.render({ state, fresh, remaining: offerActivationUsage?.remaining, update: updateSelection, submit: submitConfirmedOffers });
+      }
+      if (reviewHost && selected && availableCount) offerReview.render(reviewHost, reviewKey, selected, updateSelection,
+        issuer === "amex" ? (id, checked) => amexReview.toggle(reviewKey, id, checked) : undefined);
       else if (reviewHost?.childElementCount) reviewHost.replaceChildren();
-      const chosenCount = selected ? offerReview.selected(state.runId, selected).length : 0;
+      const chosenCount = selected ? offerReview.selected(reviewKey, selected).length : 0;
       const allowanceKnown = offerActivationUsage !== null;
       const isFree = offerActivationUsage?.accountLevel === "free";
       const remaining = isFree ? offerActivationUsage?.remaining ?? 0 : null;
@@ -3250,12 +3284,12 @@ function renderBackgroundOwnedIssuerState(snapshot: OfferOperationSnapshot) {
           : remaining == null
             ? chosenCount
             : Math.min(chosenCount, remaining);
-      const bulkCards = state.cards.filter((card) => offerReview.selected(state.runId, card).length > 0);
+      const bulkCards = state.cards.filter((card) => offerReview.selected(state.reviewId ?? state.runId, card).length > 0);
       const bulkCountsComplete = state.cards.every(
         (card) => card.countStatus === "complete" && card.availableCount === card.offers?.length,
       );
       const bulkAvailableCount = bulkCountsComplete
-        ? bulkCards.reduce((sum, card) => sum + offerReview.selected(state.runId, card).length, 0)
+        ? bulkCards.reduce((sum, card) => sum + offerReview.selected(state.reviewId ?? state.runId, card).length, 0)
         : null;
       const bulkEnrollmentCount =
         bulkAvailableCount == null
@@ -3504,6 +3538,8 @@ function resetOfferAccountUi() {
   renderOfferTabStatus();
   activeOfferRunIds.clear();
   offerReview.clear();
+  amexReview.clear();
+  resetDiscoverySettings();
   document.getElementById("offersSetupMilestone")?.setAttribute("hidden", "");
   closeOfferConfirmation({ restoreFocus: false });
   offerActivationUsage = null;
@@ -4697,6 +4733,18 @@ document.addEventListener("click", (event) => {
 });
 
 const accountOptions = document.querySelector(".user-menu");
+accountOptions?.addEventListener("toggle", () => {
+  if (offersFirstUiEnabled && accountOptions.hasAttribute("open")) void renderDiscoverySettings(enableSignInChecks);
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && offersFirstUiEnabled && changes.pendingDestination?.newValue === "offers") {
+    setDestination("offers", { persist: false });
+    void chrome.storage.local.remove(["pendingDestination", "pendingTab"]);
+  }
+  if (area === "local" && offersFirstUiEnabled && Object.keys(changes).some(key => key.startsWith(discoveryKeyPrefix))) {
+    void renderDiscoverySettings(enableSignInChecks);
+  }
+});
 document.addEventListener("click", (event) => {
   if (accountOptions instanceof HTMLDetailsElement && accountOptions.open && event.target instanceof Node && !accountOptions.contains(event.target)) accountOptions.open = false;
 });

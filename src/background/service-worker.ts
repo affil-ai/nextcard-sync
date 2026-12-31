@@ -80,6 +80,8 @@ import {
   initializeMerchantOfferAlertMonitor,
 } from "./merchant-offer-alerts";
 import { createOfferOperationStore } from "./offer-operation-store";
+import type { OfferEvidence } from "../lib/offer-selection";
+import { createSignInOffers } from "./sign-in-offers";
 import { offerOperationAnalyticsEvent } from "./offer-operation-analytics";
 import { providerSyncAnalyticsEvent } from "./provider-sync-analytics";
 import { createOfferOperationCoordinator } from "./offer-operation-coordinator";
@@ -117,6 +119,7 @@ const stateStore = createRuntimeStateStore({
 const cancelRun = createSyncRunCanceller(stateStore);
 const offerOperations = createOfferOperationStore({
   onPhaseChange: (previous, next) => {
+    signInOffers.onPhaseChange(next);
     const tracked = offerOperationAnalyticsEvent(previous, next);
     if (tracked) void captureEvent(tracked.event, tracked.properties);
     if (next.phase === "failed") {
@@ -134,11 +137,13 @@ const offerOperations = createOfferOperationStore({
 });
 let bofaOffers: ReturnType<typeof registerBofaOffers> | null = null;
 let legacyOfferStarting = false;
+const signInOffers = createSignInOffers(offerOperations, pullPrimaryOfferUrlCache);
 const offerCoordinator = createOfferOperationCoordinator(
   offerOperations,
   getCurrentHouseholdOperationScope,
   isLegacyHouseholdOperationMode,
   () => bofaOffers?.isBusy() ?? false,
+  signInOffers,
 );
 const extensionNavigatingTabs = createExtensionNavigationState();
 const capitalOneTravelRedirects = new Map<number, (url: string) => boolean>();
@@ -380,6 +385,7 @@ async function getHouseholdPopupState() {
 }
 
 async function switchHouseholdMember(memberId: string) {
+  signInOffers.interrupt();
   if (householdProfileSwitching) return { ok: false, error: "household_scope_changed" };
   householdProfileSwitching = true;
   const result = await applyHouseholdMemberSwitch(memberId).finally(() => {
@@ -803,6 +809,7 @@ function transitionAccount(action: () => Promise<void>): Promise<void> {
 }
 
 async function onSignOut() {
+  signInOffers.interrupt();
   resetAuthCache();
   void clearInjectedOfferAlerts().catch(() => undefined);
   for (const providerKey of Object.keys(stateStore.states)) {
@@ -1388,6 +1395,7 @@ chrome.runtime.onMessage.addListener(
     canWriteOffers: canCurrentMemberWriteOffers,
     offerOperations,
     offerCoordinator,
+    signInOffers,
     retryOfferSaves: retryQueuedOfferSyncs,
     refreshOfferCache: pullPrimaryOfferUrlCache,
     getActiveOfferCounts: async (expected, refresh) => {
@@ -1533,7 +1541,15 @@ chrome.runtime.onMessage.addListener(
         })),
       };
 
-      return syncDetectedOffersToNextCard(payload);
+      const reviewId = (issuer === "amex" || issuer === "chase") && typeof message.reviewId === "string" ? message.reviewId : undefined;
+      if (reviewId && reviewId !== operation.reviewId) throw new Error("stale_offer_operation");
+      const evidence = reviewId && snapshot ? new Map<string, OfferEvidence>() : undefined;
+      const status = await syncDetectedOffersToNextCard(payload, evidence);
+      if (reviewId && evidence?.size && status === "saved"
+        && offerOperationScopeMatches(operation, await getCurrentHouseholdOperationScope())) {
+        await offerOperations.addReviewFacts(operation.runId, reviewId, payload.issuerCardId, evidence);
+      }
+      return status;
     },
   }),
 );

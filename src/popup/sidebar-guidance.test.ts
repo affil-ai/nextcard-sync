@@ -9,12 +9,15 @@ async function setup() {
   const cue = document.createElement("aside");
   cue.id = "setupPinCue";
   cue.hidden = true;
+  const skip = document.createElement("button");
+  skip.id = "skipSidebarPin";
+  cue.append(skip);
   document.body.append(cue);
   const onMessage = vi.fn();
   const activated = vi.fn();
   const removed = vi.fn();
   vi.stubGlobal("chrome", {
-    runtime: { id: "extension", getURL: (path: string) => path, onMessage: { addListener: onMessage } },
+    runtime: { sendMessage: vi.fn().mockResolvedValue(undefined), id: "extension", getURL: (path: string) => path, onMessage: { addListener: onMessage } },
     windows: { getCurrent: async () => ({ id: 4 }) },
     tabs: { onActivated: { addListener: activated }, onRemoved: { addListener: removed } },
   });
@@ -65,4 +68,17 @@ it("reports panel presence only to the install guide in its own window", async (
   expect(reply).not.toHaveBeenCalled();
   listener(message, sender, reply);
   expect(reply).toHaveBeenCalledWith(true);
+});
+
+it("forwards skip to the welcome page in the current window only while guiding", async () => {
+  const { cue, listener, reply } = await setup();
+  const skip = document.getElementById("skipSidebarPin")!;
+  skip.click();
+  expect(chrome.runtime.sendMessage).not.toHaveBeenCalled();
+  listener({ type: "SETUP_PIN_CUE", show: true }, {
+    id: "extension", url: WELCOME_PAGE_PATH, tab: { active: true, windowId: 4, id: 15 },
+  }, reply);
+  skip.click();
+  expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({ type: "SKIP_SETUP_PIN", windowId: 4 });
+  expect(cue.hidden).toBe(true);
 });

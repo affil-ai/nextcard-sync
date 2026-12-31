@@ -33,6 +33,13 @@ describe("Chase discovery and activation boundary", () => {
     fetchMock.mockResolvedValueOnce(response(accounts)).mockResolvedValueOnce(response({}, 500)).mockResolvedValueOnce(response({}, 404));
     expect(await discover()).toMatchObject({ error: "request_failed", cards: [] });
   });
+  it("keeps offers with unknown status out of both activation and complete sign-in snapshots", async () => {
+    fetchMock.mockResolvedValueOnce(response(accounts)).mockResolvedValueOnce(response({
+      customerOffers: [{ offers: [{ offerIdentifier: "unknown", MerchantName: "Merchant" }] }],
+    }));
+    expect(await discover()).toMatchObject({ offerCounts: { one: 0 }, incompleteCardIds: ["one"], offersByCard: { one: [] } });
+  });
+
   it("reads offers from Chase's marketing gateway and falls back to the profile gateway", async () => {
     fetchMock.mockResolvedValueOnce(response(accounts)).mockResolvedValueOnce(response(offers()));
     expect(await discover()).toMatchObject({ offerCounts: { one: 2 } });

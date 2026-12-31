@@ -1,3 +1,5 @@
+import { watchOfferSignIn } from "./sign-in-offers";
+import type { ObservedCard } from "../lib/offer-discovery";
 import { readOfferSelection, selectEligibleOffers } from "../lib/offer-selection";
 import { readOfferContent } from "../lib/offer-content";
 import { forwardAnalyticsEvent } from "../lib/analytics-events";
@@ -70,7 +72,8 @@ function isChaseActivatedOffer(offer: ChaseOffer): boolean {
 }
 
 function isChaseActivatableOffer(offer: ChaseOffer): boolean {
-  return !isChaseActivatedOffer(offer);
+  const status = normalizeChaseOfferStatus(offer.status);
+  return status === "NEW" || status === "SERVED";
 }
 
 class ChaseReadError extends Error {
@@ -141,9 +144,10 @@ const CUSTOMER_OFFERS_PATH = "ccb/marketing/offer-management/digital-customer-ta
 const CUSTOMER_OFFERS_GATEWAYS = ["svc/gw/mkt/secure/gateway", "svc/wr/profile/secure/gateway"] as const;
 
 /** Returns the first successful gateway response, or the primary gateway's failure. */
-async function fetchCustomerOffers(host: string, headers: Record<string, string>): Promise<Response> {
+async function fetchCustomerOffers(host: string, headers: Record<string, string>, current?: () => Promise<boolean>): Promise<Response> {
   let primaryFailure: Response | null = null;
   for (const gateway of CUSTOMER_OFFERS_GATEWAYS) {
+    if (current && !await current()) throw new ChaseReadError("session_expired");
     const resp = await fetch(`https://${host}.chase.com/${gateway}/${CUSTOMER_OFFERS_PATH}`, {
       method: "GET",
       headers: { ...headers, "x-jpmc-client-request-id": crypto.randomUUID() },
@@ -159,7 +163,7 @@ async function fetchCustomerOffers(host: string, headers: Record<string, string>
   throw new ChaseReadError("request_failed");
 }
 
-async function listOffers(cardIds: string[], primaryCardId: string): Promise<ChaseOffer[]> {
+async function listOffers(cardIds: string[], primaryCardId: string, current?: () => Promise<boolean>): Promise<ChaseOffer[]> {
   const host = getHostname();
   const epi = getEnterprisePartyId();
   if (!epi) {
@@ -180,7 +184,7 @@ async function listOffers(cardIds: string[], primaryCardId: string): Promise<Cha
       "channel-type": "WEB",
       "x-jpmc-channel": "id=C30",
       "x-jpmc-csrf-token": "NONE",
-    });
+    }, current);
 
     const data = await readChaseResponse(resp);
     if (!Array.isArray(data.customerOffers)) throw new ChaseReadError("invalid_response");
@@ -206,7 +210,7 @@ async function listOffers(cardIds: string[], primaryCardId: string): Promise<Cha
         return {
           offerId: (o.offerIdentifier ?? "") as string,
           name: merchantName,
-          status: (o.offerStatusName ?? "NEW") as string,
+          status: typeof o.offerStatusName === "string" ? o.offerStatusName : "",
           recommendationIdentifier: (o.recommendationIdentifier ?? "") as string,
           offerImpressionTokenIdentifier: (o.offerImpressionTokenIdentifier ?? "") as string,
           offerSessionTokenIdentifier,
@@ -424,6 +428,39 @@ async function runEnrollment(
   }).catch(() => {});
 }
 
+function chaseObservation(o: ChaseOffer): ObservedCard["offers"][number] {
+  return {
+    issuerOfferId: o.offerId,
+    merchantName: o.name,
+    offerValue: o.offerHeaderText,
+    detailsText: o.detailsText,
+    termsText: o.termsText,
+    category: o.category,
+    expirationDate: o.offerEndTimestamp,
+    rewardType: o.offerRewardTypeCode === "PERCENTAGE" ? "percentage" : o.offerRewardTypeCode === "FLAT_AMOUNT" ? "flat_cash" : null,
+    rewardAmount: o.offerAmount,
+    rewardCurrency: "cash",
+    maxReward: o.maximumRewardAmount === 0 ? null : o.maximumRewardAmount,
+    minSpend: o.minimumSpendAmount === 0 ? null : o.minimumSpendAmount,
+    merchantUrl: o.merchantUrl,
+    merchantLogoUrl: o.merchantLogoUrl,
+    redemptionChannel: o.redemptionChannel,
+    status: isChaseActivatedOffer(o) ? "enrolled" : "detected",
+  };
+}
+
+watchOfferSignIn("chase", discoverCards, async (current, cards) => {
+  const cardIds = cards.map(card => card.id);
+  const observations = [];
+  for (const card of cards) {
+    if (!await current()) return null;
+    const offers = await listOffers(cardIds, card.id, current);
+    if (offers.some(o => !isChaseActivatableOffer(o) && !isChaseActivatedOffer(o))) return null;
+    observations.push({ ...card, offers: offers.map(chaseObservation) });
+  }
+  return observations;
+}, getEnterprisePartyId);
+
 // ── Message listener ───────────────────────────────────────
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -436,8 +473,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
       const allCardIds = cards.map((c) => c.id);
+      const capturedAt = new Date().toISOString();
       const probes = await Promise.all(cards.map((c) => listOffers(allCardIds, c.id)));
       const offerCounts: Record<string, number> = {};
+      const incompleteCardIds: string[] = [];
       for (let i = 0; i < cards.length; i++) {
         const offers = probes[i];
         const activatableOffers = offers.filter(isChaseActivatableOffer);
@@ -450,38 +489,26 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           alreadyActivated: offers.length - activatableOffers.length,
         });
 
-        if (offers.length > 0) {
-          chrome.runtime.sendMessage({
-            type: "CHASE_OFFERS_DETECTED",
-            runId: activeOfferRunId,
-            cardId: cards[i].id,
-            cardName: cards[i].name,
-            cardLastDigits: cards[i].lastDigits,
-            detectedOffers: offers.map((o) => ({
-              issuerOfferId: o.offerId,
-              merchantName: o.name,
-              offerValue: o.offerHeaderText,
-              detailsText: o.detailsText,
-              termsText: o.termsText,
-              category: o.category,
-              expirationDate: o.offerEndTimestamp,
-              rewardType: o.offerRewardTypeCode === "PERCENTAGE" ? "percentage" : o.offerRewardTypeCode === "FLAT_AMOUNT" ? "flat_cash" : null,
-              rewardAmount: o.offerAmount,
-              rewardCurrency: "cash",
-              maxReward: o.maximumRewardAmount === 0 ? null : o.maximumRewardAmount,
-              minSpend: o.minimumSpendAmount === 0 ? null : o.minimumSpendAmount,
-              merchantUrl: o.merchantUrl,
-              merchantLogoUrl: o.merchantLogoUrl,
-              redemptionChannel: o.redemptionChannel,
-              status: isChaseActivatedOffer(o) ? "enrolled" : "detected",
-            })),
-          }).catch(() => {});
-        }
+        const complete = offers.every(o => isChaseActivatableOffer(o) || isChaseActivatedOffer(o))
+          && new Set(offers.map(o => o.offerId)).size === offers.length;
+        if (!complete) incompleteCardIds.push(cards[i].id);
+        chrome.runtime.sendMessage({
+          type: "CHASE_OFFERS_DETECTED",
+          reviewId: message.reviewId,
+          snapshotComplete: complete, snapshotCapturedAt: capturedAt,
+          observedIssuerOfferIds: offers.map(o => o.offerId),
+          runId: activeOfferRunId,
+          cardId: cards[i].id,
+          cardName: cards[i].name,
+          cardLastDigits: cards[i].lastDigits,
+          detectedOffers: offers.filter(o => isChaseActivatableOffer(o) || isChaseActivatedOffer(o)).map(chaseObservation),
+        }).catch(() => {});
       }
       sendResponse({
         type: "CHASE_OFFERS_READY",
         cards: cards.map((c) => ({ id: c.id, name: c.name, lastDigits: c.lastDigits })),
         offerCounts,
+        incompleteCardIds,
         offersByCard: Object.fromEntries(cards.map((card, index) => [card.id,
           probes[index].filter(isChaseActivatableOffer).map((offer) => ({
             id: offer.offerId, name: offer.name, value: offer.offerHeaderText,

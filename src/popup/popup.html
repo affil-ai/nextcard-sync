@@ -9,9 +9,23 @@
   </head>
   <body>
     <aside id="setupPinCue" class="setup-pin-cue" hidden>
-      <img src="../welcome/pointer.svg" alt="" width="28" height="28" />
-      <strong>Open Extensions above</strong>
-      <span>Pin nextcard sync to your toolbar.</span>
+      <h2>Pin nextcard sync</h2>
+      <p>Open Extensions in Chrome’s toolbar, then select the pin beside nextcard sync.</p>
+      <div class="pin-demo" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <path d="M9 4H4v5a3 3 0 1 1 0 6v5h5a3 3 0 1 1 6 0h5v-5a3 3 0 1 0 0-6V4h-5a3 3 0 1 0-6 0Z"/>
+        </svg>
+        <div class="pin-menu">
+          <strong>Extensions</strong>
+          <div><img src="../icons/icon128.png" width="24" height="24" alt="" />nextcard sync
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M8 3h8l-1 6 3 3v2H6v-2l3-3-1-6ZM12 14v7"/>
+            </svg>
+          </div>
+        </div>
+        <img class="pin-cursor" src="../welcome/pointer.svg" alt="" width="26" height="26" />
+      </div>
+      <button type="button" id="skipSidebarPin">Skip for now</button>
     </aside>
     <!-- STARTUP VIEW: shown only while auth and rollout state are loading -->
     <div class="view active" id="loadingView" role="status" aria-live="polite">
@@ -104,6 +118,7 @@
               <div class="user-email" id="userEmail"></div>
             </div>
             <div id="profileSettings" hidden></div>
+            <section id="signInOfferSettings" aria-label="Automatic offer checks" hidden></section>
             <button class="user-replay-guide" id="installationSetupGuideBtn" type="button">Setup guide</button>
             <button class="user-replay-guide" id="onboardingReplayBtn" type="button">How it works</button>
             <button class="user-sign-out" id="userSignOutBtn" type="button">Sign out</button>
@@ -283,7 +298,7 @@
           <h2 class="home-section-label">Card offers</h2>
           <button class="info-popover-btn" type="button" aria-label="About offer tools" aria-expanded="false" aria-describedby="offersExplainer" data-info-toggle="offersExplainer">?</button>
           <div class="info-popover" id="offersExplainer" role="tooltip">
-            nextcard finds offers on your cards and saves them to your Offers dashboard. It can remind you when one works on the site you’re visiting. When you ask it to check a bank, the extension uses the account you’re already signed into. nextcard never sees or stores your bank username, password, or verification codes.
+            nextcard saves offers from your signed-in bank account to your Offers dashboard and can remind you while you shop. You can opt into automatic checks at sign-in where available. You always confirm before activating offers.
           </div>
         </div>
 
@@ -343,6 +358,15 @@
             <button type="button" class="tool-link-btn" id="amexOffersLoadingCancel">Cancel</button>
           </div>
           <div id="amexOffersReady" class="tool-expand review-panel" style="display:none;">
+            <button type="button" id="amexMethodButton" aria-haspopup="dialog" aria-controls="amexMethodDialog" hidden>
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <path d="M3 6h3m4 0h11M3 12h11m4 0h3M3 18h3m4 0h11"/><circle cx="8" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/>
+              </svg>
+              <span>Activation method</span>
+              <strong id="amexMethodValue">One card</strong>
+              <span id="amexMethodHint">Compare cards with Smart</span>
+            </button>
+            <div id="amexSmartReview" hidden></div>
             <div id="amexOffersCardSelectWrap" style="display:none;"><select name="amex-card" aria-label="Choose a card" id="amexOffersCardSelect" class="tool-select"></select></div>
             <div class="offer-availability-row"><div class="tool-status" id="amexOffersOfferCount"></div><button class="tool-link-btn" type="button" id="amexOffersRefreshBtn">Refresh</button></div>
             <label id="amexOffersSharedOption" class="tool-check-option" style="display:none;">
@@ -1791,7 +1815,7 @@
             </div>
           </dl>
           <p class="privacy-tool-note">
-            Offer reminders compare the active shopping-site hostname with saved offers. Offers and Discover bonuses use your signed-in issuer tab. For Chase bonuses, nextcard submits your card endings, last name and billing ZIP code to check eligibility.
+            You can opt into automatic offer checks at sign-in for supported banks and turn them off in settings. Activation always requires your confirmation. Shopping reminders compare the active shopping-site hostname with saved offers. Offers and Discover bonuses use your signed-in issuer tab. For Chase bonuses, nextcard submits your card endings, last name and billing ZIP code to check eligibility.
             <a href="https://www.nextcard.com/privacy/nextcard-sync" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
           </p>
         </div>
@@ -1803,6 +1827,22 @@
         <button class="consent-cancel-btn" id="consentCancelBtn" type="button">Cancel</button>
       </div>
     </div>
+
+    <dialog id="amexMethodDialog" aria-labelledby="amexMethodTitle">
+      <div class="method-heading">
+        <h2 id="amexMethodTitle">Activation method</h2>
+        <button type="button" id="amexMethodClose" aria-label="Close activation methods">×</button>
+      </div>
+      <button type="button" id="amexMethodOne" class="method-option" aria-pressed="true">
+        <strong>One card</strong>
+        <span>Choose a card. Activate all its offers or uncheck any you don’t want.</span>
+      </button>
+      <button type="button" id="amexMethodSmart" class="method-option" aria-pressed="false">
+        <strong>Smart</strong>
+        <span>Compare eligible cards for each offer. We suggest a card when we can verify a better credit or rewards rate. Change cards or skip any offer.</span>
+      </button>
+      <p id="amexMethodNote">Nothing activates until you confirm.</p>
+    </dialog>
 
     <!-- OFFER ACTION CONFIRMATION -->
     <div class="consent-modal-backdrop" id="offerConfirmModal">

@@ -46,6 +46,8 @@ export interface OfferOperationState {
   startedAt: string;
   updatedAt: string;
   checkedAt: string | null;
+  // A refresh keeps the run ID, but must invalidate prior assignments and late saves.
+  reviewId?: string;
   cards: OfferOperationCard[];
   selectedCardKeys: string[];
   total: number | null;
@@ -272,7 +274,7 @@ function normalizeCard(value: unknown): OfferOperationCard | null {
         ? value.availableCount
         : null,
     countStatus,
-    offers: readReviewOffers(value.offers),
+    offers: readReviewOffers(value.offers, true),
     sharedOfferCount:
       typeof value.sharedOfferCount === "number" && value.sharedOfferCount >= 0
         ? Math.floor(value.sharedOfferCount)
@@ -324,6 +326,7 @@ export function normalizeOfferOperation(value: unknown): OfferOperationState | n
         : null,
     startedAt: value.startedAt,
     updatedAt: value.updatedAt,
+    ...(typeof value.reviewId === "string" ? { reviewId: value.reviewId } : {}),
     checkedAt: typeof value.checkedAt === "string" ? value.checkedAt : null,
     cards: Array.isArray(value.cards)
       ? value.cards.map(normalizeCard).filter((card): card is OfferOperationCard => Boolean(card))

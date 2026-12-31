@@ -137,7 +137,10 @@ export function createConsentController(options: {
       : null;
     options.consentModal.classList.add("visible");
     options.consentModal.setAttribute("aria-hidden", "false");
-    queueMicrotask(() => options.consentCheckbox.focus());
+    queueMicrotask(() => {
+      if (options.consentCheckbox.disabled) options.consentBody.querySelector("input")?.focus();
+      else options.consentCheckbox.focus();
+    });
   }
 
   function closeModal(restoreFocus = true) {
@@ -199,6 +202,9 @@ export function createConsentController(options: {
   function resetCopy() {
     options.consentTitle.textContent = "Before we continue";
     options.consentBody.innerHTML = defaultBody;
+    options.consentCheckbox.disabled = false;
+    const row = options.consentCheckbox.closest("label");
+    if (row) row.hidden = false;
     options.consentContinueBtn.textContent = "Agree & continue";
   }
 
@@ -213,7 +219,7 @@ export function createConsentController(options: {
     },
     requestAction(
       action: () => void,
-      copy?: { title?: string; body?: string; continueLabel?: string },
+      copy?: { title?: string; body?: string; continueLabel?: string; consentViaButton?: boolean },
     ) {
       pendingProvider = null;
       pendingAction = action;
@@ -221,9 +227,13 @@ export function createConsentController(options: {
       if (copy?.title) options.consentTitle.textContent = copy.title;
       if (copy?.body) options.consentBody.innerHTML = copy.body;
       if (copy?.continueLabel) options.consentContinueBtn.textContent = copy.continueLabel;
-      openModal();
+      const consentViaButton = copy?.consentViaButton === true;
+      const row = options.consentCheckbox.closest("label");
+      if (row) row.hidden = consentViaButton;
+      options.consentCheckbox.disabled = consentViaButton;
       options.consentCheckbox.checked = false;
-      options.consentContinueBtn.disabled = true;
+      options.consentContinueBtn.disabled = !consentViaButton;
+      openModal();
     },
   };
 }

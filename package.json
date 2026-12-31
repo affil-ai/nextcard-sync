@@ -1,6 +1,6 @@
 {
   "name": "nextcard-sync",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@9.15.4",
@@ -8,7 +8,7 @@
     "dev": "vite build --watch --mode development",
     "build": "vite build",
     "clean": "rm -rf dist dist-dev extension.zip",
-    "test": "vitest run src",
+    "test": "vitest run --dir src",
     "typecheck": "tsc --noEmit",
     "verify:artifact": "node scripts/verify-artifact.mjs"
   },

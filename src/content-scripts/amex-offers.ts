@@ -1,4 +1,8 @@
 import { sameCardSuffix } from "../lib/card-digits";
+import { completeAmexListing, createConfirmedPlan, enrolledIds, isAmexIssuerEnrolledStatus } from "./amex-confirmed-plan";
+import { cardSetKey, sameSession } from "../lib/offer-discovery";
+import { watchOfferSignIn } from "./sign-in-offers";
+import type { ObservedCard } from "../lib/offer-discovery";
 import { readOfferSelection, selectEligibleOffers } from "../lib/offer-selection";
 import { createAmexOfferContentLoader } from "./amex-offer-content";
 import { readOfferContent } from "../lib/offer-content";
@@ -428,13 +432,18 @@ async function discoverCardsFromDashboard(inactive: Set<string>): Promise<AmexCa
 }
 
 /** Try digitalData.products first, fall back to dashboard HTML parsing */
-async function discoverCards(): Promise<AmexCard[]> {
+async function discoverCards(exact = false): Promise<AmexCard[]> {
   // Both sources can list the same product. A stale fallback must not revive
   // a card explicitly identified as inactive by the other source.
   const inactive = new Set<string>();
   const productCards = await discoverCardsFromProducts(inactive);
   const dashboardCards = await discoverCardsFromDashboard(inactive);
-  return mergeDiscoveredCards(productCards.filter((card) => !inactive.has(card.id)), dashboardCards);
+  const products = productCards.filter(card => !inactive.has(card.id));
+  // Manual labels may use suffixes. A binding must agree on actual card
+  // identifiers across all available sources, even if their suffixes match.
+  if (exact && products.length && dashboardCards.length
+    && await cardSetKey("amex", products.map(card => card.id)) !== await cardSetKey("amex", dashboardCards.map(card => card.id))) return [];
+  return mergeDiscoveredCards(products, dashboardCards);
 }
 
 // ── Offer Listing ──────────────────────────────────────────
@@ -443,7 +452,7 @@ function parseModernOffer(o: Record<string, unknown>): AmexOffer {
   return {
     offerId: (o.id ?? o.source_id ?? "") as string,
     name: (o.name ?? "Unknown") as string,
-    status: (o.status ?? "ELIGIBLE") as string,
+    status: readString(o.status) ?? "",
     shortDescription: (o.short_description ?? null) as string | null,
     detailsText: readOfferContent(o.long_description),
     termsText: readOfferContent(o.terms),
@@ -467,7 +476,7 @@ function parseLegacyOffer(o: Record<string, unknown>): AmexOffer {
   return {
     offerId: (o.offerId ?? o.id ?? "") as string,
     name: (o.title ?? o.merchantName ?? "Unknown") as string,
-    status: ((o.enrollmentDetails as Record<string, unknown> | undefined)?.status ?? "NOT_ENROLLED") as string,
+    status: isRecord(o.enrollmentDetails) ? readString(o.enrollmentDetails.status) ?? "" : "",
     shortDescription: (o.shortDescription ?? null) as string | null,
     detailsText: readOfferContent(o.longDescription),
     category: ((o.applicableCategories as Array<{ text: string }> | undefined)?.[0]?.text ?? null) as string | null,
@@ -487,16 +496,8 @@ function parseLegacyOffer(o: Record<string, unknown>): AmexOffer {
   };
 }
 
-function normalizeAmexOfferStatus(status: string | null | undefined): string {
-  return (status ?? "").trim().toUpperCase();
-}
-
-function isAmexIssuerEnrolledStatus(status: string | null | undefined): boolean {
-  return ["ENROLLED", "ADDED"].includes(normalizeAmexOfferStatus(status));
-}
-
 function isUnenrolledOffer(offer: AmexOffer): boolean {
-  return !isAmexIssuerEnrolledStatus(offer.status);
+  return isExplicitlyEligibleAmexOffer(offer.status);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -592,17 +593,20 @@ async function listOffersModern(
 
     const data = resp.data as Record<string, unknown>;
     const all = (data.offers ?? []) as Record<string, unknown>[];
-    const eligibleCount = (data.count as Record<string, unknown> | undefined)?.eligible;
+    const counts = isRecord(data.count) ? data.count : null;
+    const eligibleCount = counts?.eligible;
+    const enrolledCount = counts?.enrolled;
     const offers = all
       .filter((offer) => offer.type === "MERCHANT")
       .map(parseModernOffer);
     const isEligibleOnlyRequest = statuses.length === 1 && statuses[0] === "ELIGIBLE";
-    // The modern endpoint has no pagination. Treat it as complete only when
-    // Amex's count confirms that we received every eligible merchant offer.
-    const complete =
-      isEligibleOnlyRequest &&
-      typeof eligibleCount === "number" &&
-      offers.length === eligibleCount;
+    // The modern endpoint has no pagination. A combined listing is complete
+    // only when both totals agree with explicitly reported issuer statuses.
+    const complete = Array.isArray(data.offers) && typeof eligibleCount === "number"
+      && offers.filter(isUnenrolledOffer).length === eligibleCount
+      && (isEligibleOnlyRequest ? offers.length === eligibleCount
+        : typeof enrolledCount === "number" && offers.length === eligibleCount + enrolledCount
+          && offers.filter(offer => isAmexIssuerEnrolledStatus(offer.status)).length === enrolledCount);
 
     return {
       offers,
@@ -621,14 +625,14 @@ async function listOffers(cardId: string, locale = "en-US"): Promise<AmexOfferLi
   return await listOffersModern(cardId, locale);
 }
 
-async function listAllOffers(cardId: string, locale = "en-US", deadline?: number): Promise<AmexOfferList | null> {
+async function listAllOffers(cardId: string, locale = "en-US", deadline?: number, current?: () => Promise<boolean>): Promise<AmexOfferList | null> {
   const readTimeout = () => deadline === undefined ? AMEX_API_TIMEOUT_MS : Math.max(0, Math.min(AMEX_API_TIMEOUT_MS, deadline - Date.now()));
   if (readTimeout() === 0) return null;
   const firstPage = await listOffersLegacyPage(cardId, locale, 1, readTimeout());
   if (!firstPage) {
-    if (readTimeout() === 0) return null;
+    if (readTimeout() === 0 || current && !await current()) return null;
     // Discovery must also observe offers added directly or through another app.
-    // Combined listings stay incomplete until Amex supplies a verifiable total.
+    // Combined listings require independently verifiable totals for both states.
     return await listOffersModern(cardId, locale, ["ELIGIBLE", "ENROLLED"], readTimeout());
   }
   if (firstPage.rawOfferCount === 0) {
@@ -641,6 +645,7 @@ async function listAllOffers(cardId: string, locale = "en-US", deadline?: number
   }
 
   for (let pageNumber = 2; pageNumber <= MAX_AMEX_OFFER_PAGES; pageNumber += 1) {
+    if (current && !await current()) return null;
     const page = readTimeout() > 0 ? await listOffersLegacyPage(cardId, locale, pageNumber, readTimeout()) : null;
     if (!page) {
       return {
@@ -1349,10 +1354,11 @@ async function runEnrollment(
   }).catch(() => {});
 }
 
-function syncDetectedSnapshot(card: AmexCard, offers: AmexOffer[], runId: string | null, capturedAt?: string, observedAt = capturedAt ?? new Date().toISOString(), accountCardIds?: string[]) {
+function syncDetectedSnapshot(card: AmexCard, offers: AmexOffer[], runId: string | null, capturedAt?: string, observedAt = capturedAt ?? new Date().toISOString(), accountCardIds?: string[], reviewId?: string) {
   return chrome.runtime.sendMessage({
     type: "AMEX_OFFERS_DETECTED",
     runId,
+    reviewId,
     cardId: card.id,
     cardName: card.name,
     cardLastDigits: card.lastDigits,
@@ -1361,24 +1367,89 @@ function syncDetectedSnapshot(card: AmexCard, offers: AmexOffer[], runId: string
     snapshotComplete: capturedAt !== undefined,
     snapshotCapturedAt: capturedAt,
     observedIssuerOfferIds: capturedAt ? offers.map((offer) => offer.offerId).filter(Boolean) : undefined,
-    detectedOffers: offers.map((offer) => ({
+    detectedOffers: offers.filter(o => isUnenrolledOffer(o) || isAmexIssuerEnrolledStatus(o.status)).map((offer) => ({
       ...toEnrolledOfferSyncMessage(offer),
       status: isUnenrolledOffer(offer) ? "detected" : "enrolled",
     })),
   }).catch(() => {});
 }
 
+const verifyLogin = watchOfferSignIn("amex", () => discoverCards(true), async (current, cards) => {
+  const observations: ObservedCard[] = [];
+  for (const card of cards) {
+    if (!await current()) return null;
+    const list = await listAllOffers(card.id, "en-US", undefined, current);
+    if (!completeAmexListing(list)) return null;
+    observations.push({
+      id: card.id, name: card.name, lastDigits: card.lastDigits,
+      offers: list.offers.map((offer): ObservedCard["offers"][number] => ({
+        ...toEnrolledOfferSyncMessage(offer),
+        status: isUnenrolledOffer(offer) ? "detected" : "enrolled",
+      })),
+    });
+  }
+  return observations;
+});
+
 // ── Message listener ───────────────────────────────────────
 
 let selectedCardName = "";
 let selectedCardLastDigits: string | null = null;
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+const confirmedPlan = createConfirmedPlan({
+  verifiedSession: verifyLogin,
+  async activate({ runId, reviewId, cardId, offerId }) {
+    if (!isRunActive(runId)) return "unknown";
+    const result: unknown = await chrome.runtime.sendMessage({
+      type: "AMEX_OFFERS_PLAN_SUBMIT", runId, reviewId, cardId, offerId,
+    });
+    if (!isRunActive(runId) || result === "stop") return "unknown";
+    const status = await verifyEnrollment(cardId, offerId, "en-US", runId);
+    if (status === "enrolled") return "added";
+    return status === "eligible" && result === "failed" ? "failed" : "unknown";
+  },
+}, cardId => listAllOffers(cardId),
+  async (runId, reviewId) => isRunActive(runId) && await chrome.runtime.sendMessage({
+    type: "AMEX_OFFERS_PLAN_CURRENT", runId, reviewId,
+  }) === true && isRunActive(runId),
+  (runId, counts) => sendProgress({ runId, ...counts }),
+);
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type === "AMEX_OFFERS_VALIDATE_PLAN" || message.type === "AMEX_OFFERS_APPLY_PLAN") {
+    const { runId, reviewId } = message;
+    if (sender.id !== chrome.runtime.id || sender.tab || !isRunActive(runId)) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    if (message.type === "AMEX_OFFERS_VALIDATE_PLAN") {
+      void confirmedPlan.validate(runId, reviewId, message.selection)
+        .then(planId => sendResponse({ planId })).catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+    const run = confirmedPlan.take(runId, reviewId, message.planId);
+    if (!run) {
+      sendResponse({ ok: false, error: "Please review the current offers again." });
+      return false;
+    }
+    sendResponse({ ok: true });
+    void run().then(({ verified, ...counts }) => chrome.runtime.sendMessage({
+      type: "AMEX_OFFERS_COMPLETE", runId, ...counts, cancelled: !isRunActive(runId),
+      enrolledByCard: Array.from(verified, ([card, offers]) => ({
+        cardId: card.id, cardName: card.name, cardLastDigits: card.lastDigits,
+        enrolledOffers: offers.map(toEnrolledOfferSyncMessage),
+      })),
+    })).catch(() => {});
+    return false;
+  }
   if (message.type === "AMEX_OFFERS_DISCOVER") {
+    confirmedPlan.reset();
     activeOfferRunId = typeof message.runId === "string" ? message.runId : activeOfferRunId;
     const discoveryRunId = activeOfferRunId;
+    const reviewId = readString(message.reviewId) ?? undefined;
     cancelled = false;
     (async () => {
+      const session = reviewId ? await verifyLogin().catch(() => null) : null;
       const cards = await discoverCards();
       if (cards.length === 0) {
         sendResponse({ type: "AMEX_OFFERS_READY", cards: [], offerCounts: {}, error: "no_cards" });
@@ -1390,10 +1461,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ type: "AMEX_OFFERS_READY", cards: [], offerCounts: {}, error: "cancelled" });
         return;
       }
+      if (reviewId && discoveryRunId && session?.issuer === "amex"
+        && session.cards === await cardSetKey("amex", cards.map(card => card.id))
+        && probes.every(completeAmexListing) && sameSession(session, await verifyLogin().catch(() => null))) {
+        confirmedPlan.reset({ session, runId: discoveryRunId, reviewId, cards, listings: probes });
+      }
+      const enrolled = enrolledIds(probes);
+      const available = (offer: AmexOffer) => isUnenrolledOffer(offer) && !enrolled.has(offer.offerId);
       const offerCounts: Record<string, number> = {};
       for (let i = 0; i < cards.length; i++) {
         const snapshot = probes[i];
-        if (snapshot) offerCounts[cards[i].id] = snapshot.eligibleCount ?? snapshot.offers.filter(isUnenrolledOffer).length;
+        if (snapshot) offerCounts[cards[i].id] = completeAmexListing(snapshot)
+          ? snapshot.offers.filter(available).length
+          : snapshot.eligibleCount ?? snapshot.offers.filter(available).length;
       }
       const snapshotCapturedAt = new Date().toISOString();
       // Save the initial listing immediately, even if the issuer tab closes before
@@ -1401,7 +1481,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       for (let i = 0; i < cards.length; i++) {
         const snapshot = probes[i];
         if (snapshot && (snapshot.offers.length > 0 || snapshot.complete)) {
-          void syncDetectedSnapshot(cards[i], snapshot.offers, discoveryRunId, snapshot.complete ? snapshotCapturedAt : undefined, snapshotCapturedAt, cards.map(card => card.id));
+          void syncDetectedSnapshot(cards[i], snapshot.offers, discoveryRunId, completeAmexListing(snapshot) ? snapshotCapturedAt : undefined, snapshotCapturedAt, cards.map(card => card.id), reviewId);
         }
       }
       // Show the card picker immediately. Full terms are a read-only enrichment
@@ -1420,9 +1500,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         cards: cards.map((c) => ({ id: c.id, name: c.name, lastDigits: c.lastDigits, accountKey: c.accountKey, locale: "en-US" })),
         offerCounts,
         sharedOfferPreview,
+        incompleteCardIds: cards.filter((_, i) => !completeAmexListing(probes[i])).map(card => card.id),
         offersByCard: Object.fromEntries(cards.map((card, index) => [card.id,
-          probes[index] ? probes[index].offers.filter(isUnenrolledOffer).map((offer) => ({
+          probes[index] ? probes[index].offers.filter(available).map((offer) => ({
             id: offer.offerId, name: offer.name, value: offer.shortDescription,
+            expiration: offer.expirationText, channel: offer.redemptionChannel,
             details: offer.detailsText ?? null, terms: offer.termsText ?? null,
           })) : null])),
         offerProbeError: probes.every((probe) => probe === null) ? "offer_probe_failed" : undefined,
@@ -1438,13 +1520,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
         if (offers.some((offer) => offer.termsText || offer.detailsText)) {
           await chrome.runtime.sendMessage({
-            type: "AMEX_OFFERS_REVIEW_DETAILS", runId: discoveryRunId, cardId: cards[i].id,
+            type: "AMEX_OFFERS_REVIEW_DETAILS", runId: discoveryRunId, reviewId, cardId: cards[i].id,
             offers: offers.filter(isUnenrolledOffer).map((offer) => ({
               id: offer.offerId, name: offer.name, value: offer.shortDescription,
               details: offer.detailsText ?? null, terms: offer.termsText ?? null,
             })),
           }).catch(() => {});
-          await syncDetectedSnapshot(cards[i], offers, discoveryRunId, undefined, snapshotCapturedAt, cards.map(card => card.id));
+          await syncDetectedSnapshot(cards[i], offers, discoveryRunId, undefined, snapshotCapturedAt, cards.map(card => card.id), reviewId);
         }
       }
     })();

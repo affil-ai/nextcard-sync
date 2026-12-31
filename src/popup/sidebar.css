@@ -1087,22 +1087,251 @@ button.provider-card:hover { background: var(--surface); }
   #homeView .dismiss-notice { min-height: 44px; width: 44px; }
 }
 
-/* The browser owns the toolbar. Point from the panel directly beneath it. */
+body:has(#setupPinCue:not([hidden])) > .view { display: none; }
 .setup-pin-cue:not([hidden]) {
-  display: grid;
-  justify-items: center;
-  text-align: center;
-  gap: 3px;
-  padding: 10px 0 18px;
-  color: var(--ink);
+  display: grid; justify-items: center; text-align: center; gap: 16px;
+  padding: clamp(20px, 10vh, 84px) 14px 24px; color: var(--ink);
 }
-.setup-pin-cue strong { font-size: 16px; }
-.setup-pin-cue span { font-size: 14px; }
-.setup-pin-cue img { margin-bottom: 5px; transform: rotate(32deg); }
+.setup-pin-cue h2 { font-size: 23px; margin: 0; }
+.setup-pin-cue p { max-width: 290px; margin: 0; font-size: 15px; line-height: 1.5; }
+.pin-demo {
+  position: relative; width: min(100%, 300px); height: 188px; border-radius: 16px;
+  background: linear-gradient(#eee7e0 48px, #faf6f2 48px); font-size: 14px;
+}
+.pin-demo > svg { position: absolute; right: 22px; top: 12px; }
+.pin-menu {
+  position: absolute; inset: 46px 12px auto; padding: 16px 12px; border-radius: 12px;
+  text-align: left; background: white; box-shadow: 0 6px 16px #3420191a;
+}
+.pin-menu > div { display: flex; align-items: center; gap: 8px; margin-top: 16px; }
+.pin-menu svg { margin-left: auto; color: #215bc7; fill: currentColor; }
+.pin-cursor { position: absolute; right: 12px; top: 104px; }
+#skipSidebarPin { padding: 12px; text-decoration: underline; color: inherit; background: none; border: none; cursor: pointer; font: inherit; }
 @media (prefers-reduced-motion: no-preference) {
-  .setup-pin-cue img { animation: pin-cue 1.8s ease-in-out infinite; }
+  .pin-cursor { animation: guide-pointer 4s ease-in-out infinite; }
+  .pin-menu { animation: guide-menu 4s infinite; }
+  .pin-menu svg { animation: guide-pin 4s infinite; }
 }
-@keyframes pin-cue {
-  0%, 48%, 100% { transform: translateY(0) rotate(32deg); }
-  24% { transform: translateY(-7px) rotate(32deg); }
+@keyframes guide-pointer {
+  0%, 100% { transform: translate(-48px, -46px); opacity: 0; }
+  20%, 32% { transform: translateY(-78px); opacity: 1; }
+  62%, 85% { transform: none; opacity: 1; }
+}
+@keyframes guide-menu { 0%, 23%, 100% { opacity: 0; } 30%, 92% { opacity: 1; } }
+@keyframes guide-pin { 0%, 63% { fill: transparent; color: #635850; } 70%, 100% { fill: currentColor; } }
+
+#signInOfferSettings { border-bottom: 1px solid var(--line); padding: 9px 6px; color: var(--ink); font-size: 13px; }
+#signInOfferSettings label, .consent-modal label.automatic-check { display: flex; gap: 8px; align-items: flex-start; text-align: left; line-height: 1.4; cursor: pointer; }
+#signInOfferSettings label { padding: 7px 0; }
+#signInOfferSettings input, .automatic-check input { flex: none; margin: 2px 0 0; accent-color: var(--ink); }
+.consent-modal label.automatic-check { padding: 12px; background: var(--selected); border-radius: 10px; margin-block: 12px; font-weight: 700; color: var(--ink); }
+.automatic-check small { display: block; font-size: 12px; margin-top: 4px; font-weight: 400; }
+.discovered-count { font-size: 13px; color: var(--ink); }
+.tool-card.is-review .discovered-count, .provider-info:has(.discovered-count) .provider-desc { display: none; }
+
+/* Amex review keeps the activation method above both views. */
+#amexMethodButton {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 5px 9px;
+  margin: 7px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: white;
+  color: var(--ink);
+  text-align: left;
+  font-size: 14px;
+  font-weight: 550;
+  box-shadow: 0 1px 3px rgb(52 32 25 / 5%);
+}
+#amexMethodButton:focus-visible, .smart-card:focus-visible,
+#amexSmartReview .method-option:focus-visible { outline-offset: -3px; }
+#amexMethodButton::after, .smart-card::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+  grid-column: 4;
+  grid-row: 1;
+}
+#amexMethodButton:hover, .smart-card:hover, .method-option:not(:disabled):hover {
+  background: var(--selected);
+  border-color: var(--depth);
+}
+#amexMethodValue { white-space: nowrap; }
+#amexMethodHint { grid-column: 2 / -1; font-size: 13px; font-weight: 400; }
+.offer-group > span {
+  display: inline-block;
+  font-weight: 700;
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--selected);
+  color: var(--warning);
+  vertical-align: 1px;
+  margin-left: 3px;
+}
+#amexMethodDialog, .smart-confirm {
+  margin: auto;
+  padding: 18px;
+  width: min(396px, 100% - 2 * var(--gutter));
+  max-height: calc(100dvh - 28px);
+  overflow-y: auto;
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  background: white;
+  color: var(--ink);
+  font: inherit;
+  overflow-wrap: anywhere;
+}
+#amexMethodDialog::backdrop, .smart-confirm::backdrop { background: rgb(35 19 12 / 32%); }
+.method-heading, .smart-summary { display: flex; align-items: center; justify-content: space-between; gap: 7px; }
+.method-heading h2, .smart-confirm h2 { font-size: 19px; letter-spacing: -.35px; }
+#amexMethodClose {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  background: none;
+  font-size: 23px;
+  line-height: 1;
+  color: inherit;
+}
+.method-option {
+  display: block;
+  width: 100%;
+  padding: 13px;
+  margin-top: 10px;
+  background: white;
+  color: var(--ink);
+  font-size: 14px;
+  text-align: left;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+}
+.method-option strong { font-size: 15px; }
+.method-option > span:last-child:not(.smart-suggested) { display: block; margin-top: 5px; }
+.method-option::before {
+  content: "";
+  float: right;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  margin: 2px 0 2px 8px;
+}
+.method-option[aria-pressed=true] { background: var(--selected); border-color: var(--primary); }
+.method-option[aria-pressed=true]::before {
+  content: "✓";
+  text-align: center;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 700;
+  color: white;
+  background: var(--ink);
+}
+
+#amexMethodNote { margin-top: 14px; text-align: center; font-size: 13px; }
+.offer-group { font-size: 14px; font-weight: 700; margin: 0; padding: 11px 0 3px; }
+.offer-group.featured::before { content: "★"; color: var(--depth); margin-right: 6px; }
+.offer-group:not(.featured) > span { color: var(--ink); background: var(--surface); }
+#amexOffersReady.smart-active > :not(#amexMethodButton, #amexSmartReview),
+#amexOffersReady.smart-detail #amexMethodButton,
+#amexOffersCard:has(.smart-detail) #amexOffersRefreshBtn { display: none !important; }
+#amexOffersReady.smart-active { gap: 0; }
+#amexSmartReview {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  text-align: left;
+  font: 400 14px/1.43 var(--nextcard-font);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.smart-heading { padding: 5px 0 11px; border-bottom: 1px solid var(--line); }
+.smart-heading h2 { font-size: 18px; letter-spacing: -.3px; margin-bottom: 4px; }
+.smart-rows, .smart-detail-body, .smart-confirm-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding-inline: 2px;
+}
+.smart-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(47%);
+  gap: 5px 7px;
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+  padding: 10px 0;
+}
+.smart-offer strong { display: block; font-size: 15px; }
+.smart-card {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 7px 10px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.smart-card::after { flex-shrink: 0; }
+.smart-card.needed { background: var(--selected); border-color: var(--primary); }
+.smart-reason { grid-column: 1 / -1; font-size: 13px; }
+.smart-reason::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin: 0 7px 2px 0;
+  background: var(--success);
+  border-radius: 50%;
+}
+.smart-row:has(.needed) .smart-reason::before { background: var(--depth); }
+#amexSmartReview .smart-actions { flex: none; display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
+.smart-actions .sync-btn, .smart-confirm .sync-btn { width: 100%; min-height: 42px; margin: 0; font-size: 15px; }
+#amexSmartReview .tool-link-btn, .smart-confirm .tool-link-btn { font-size: 14px; min-height: 30px; text-decoration: none; }
+#amexSmartReview .smart-summary .tool-link-btn { color: var(--warning); font-size: 13px; }
+.smart-summary { font-size: 13px; }
+.smart-summary strong:first-child { font-size: 14px; }
+.smart-detail-body { padding-block: 15px 12px; }
+.smart-detail-body h2 { font-size: 21px; margin: 3px 0 5px; }
+.smart-detail-body h2:focus-visible, .smart-confirm h2:focus-visible { outline: none; }
+.smart-detail-body p, .smart-detail-body details { margin-block: 8px; white-space: pre-line; }
+.smart-deal { font-size: 16px; }
+.smart-choose { margin-top: 18px; font-size: 15px; }
+.smart-suggested { margin-left: 8px; font-size: 12px; color: var(--success); font-weight: 700; }
+.smart-skip { display: block; margin: 14px auto 0; width: 100%; }
+.smart-confirm[open] { display: flex; flex-direction: column; gap: 13px; }
+.smart-confirm-list { flex: 0 1 auto; border-block: 1px solid var(--line); }
+.smart-confirm .sync-btn { font-family: var(--nextcard-font); font-weight: 700; box-shadow: 0 2px 0 var(--depth); }
+.smart-confirm .sync-btn:active { box-shadow: none; }
+.smart-confirm-list .smart-summary { padding: 11px 0 5px; }
+.smart-confirm-list .smart-summary strong:last-child { white-space: nowrap; }
+.smart-confirm-list p { margin-bottom: 12px; }
+.smart-confirm-list p + .smart-summary { border-top: 1px solid var(--line); }
+@media (max-width: 349px), (max-height: 610px) {
+  #amexMethodButton { font-size: 13px; padding: 8px; gap: 5px; }
+  #amexMethodHint { font-size: 12px; }
+  .smart-card { font-size: 12px; padding-inline: 7px; }
+  .smart-heading { padding-block: 4px; }
+  .smart-heading h2 { font-size: 16px; }
+  .smart-heading p { font-size: 13px; }
 }

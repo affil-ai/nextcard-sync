@@ -11,6 +11,7 @@ import {
   type OfferOperationSnapshot,
   type OfferOperationState,
 } from "../lib/offer-operation";
+import type { OfferEvidence } from "../lib/offer-selection";
 import type { HouseholdOperationScope } from "../lib/household-context";
 
 type OperationPatch = Partial<Omit<OfferOperationState, "runId" | "issuer" | "startedAt">>;
@@ -184,25 +185,57 @@ export function createOfferOperationStore(options: {
     return next;
   }
 
+  // The wallet save can beat the issuer's response. Buffer only this check's
+  // facts, then merge under the store's atomic patch so late terms survive.
+  const earlyFacts = new Map<string, ReadonlyMap<string, OfferEvidence>>();
+  let earlyReviewId: string | undefined;
+
+  function withFacts(card: OfferOperationCard, facts?: ReadonlyMap<string, OfferEvidence>) {
+    if (!facts?.size || !card.offers) return card;
+    return { ...card, offers: card.offers.map(offer => {
+      const evidence = facts.get(offer.id);
+      return evidence ? { ...offer, evidence } : offer;
+    }) };
+  }
+
+  async function addReviewFacts(runId: string, reviewId: string, cardId: string, facts: ReadonlyMap<string, OfferEvidence>) {
+    if (!facts.size) return;
+    await patch(runId, current => {
+      if ((current.issuer !== "amex" && current.issuer !== "chase") || current.reviewId !== reviewId || snapshot.active?.runId !== runId) return null;
+      if (current.phase === "checking" || current.phase === "waiting_for_login") {
+        if (earlyReviewId !== reviewId) earlyFacts.clear();
+        earlyReviewId = reviewId;
+        earlyFacts.set(cardId, facts);
+        return null;
+      }
+      if (current.phase !== "ready_to_add") return null;
+      return { cards: current.cards.map(card => card.key === cardId ? withFacts(card, facts) : card) };
+    });
+  }
+
   async function markReady(
     runId: string,
     cards: OfferOperationCard[],
   ) {
     await hydrate();
-    const current = snapshot.active?.runId === runId
-      ? snapshot.active
-      : null;
-    return patch(runId, {
-      phase: "ready_to_add",
-      cards,
-      checkedAt: new Date().toISOString(),
-      error: null,
-      total: null,
-      added: 0,
-      failed: 0,
-      remaining: null,
-      saveStatus: current?.saveStatus ?? "not_started",
-      saveError: current?.saveError ?? null,
+    return patch(runId, current => {
+      if (snapshot.active?.runId !== runId) return null;
+      const enriched = earlyReviewId && earlyReviewId === current.reviewId
+        ? cards.map(card => withFacts(card, earlyFacts.get(card.key))) : cards;
+      earlyFacts.clear();
+      earlyReviewId = undefined;
+      return {
+        phase: "ready_to_add",
+        cards: enriched,
+        checkedAt: new Date().toISOString(),
+        error: null,
+        total: null,
+        added: 0,
+        failed: 0,
+        remaining: null,
+        saveStatus: current.saveStatus,
+        saveError: current.saveError,
+      };
     });
   }
 
@@ -248,13 +281,14 @@ export function createOfferOperationStore(options: {
     runId: string,
     selectedCardKeys: string[],
     total: number | null,
+    reviewId?: string,
   ) {
     await reconcile();
     const active = snapshot.active;
     if (!active || active.runId !== runId) {
       return { ok: false as const, error: "run_not_active" };
     }
-    if (!isOfferResultFresh(active)) {
+    if (!isOfferResultFresh(active) || (reviewId !== undefined && active.reviewId !== reviewId)) {
       return { ok: false as const, error: "results_stale" };
     }
     const availableKeys = new Set(active.cards.map((card) => card.key));
@@ -264,7 +298,8 @@ export function createOfferOperationStore(options: {
     ) {
       return { ok: false as const, error: "invalid_card_selection" };
     }
-    const state = await patch(runId, {
+    const state = await patch(runId, current => current.phase !== "ready_to_add"
+      || current.reviewId !== active.reviewId || snapshot.active?.runId !== runId ? null : {
       phase: "adding",
       selectedCardKeys,
       total,
@@ -327,6 +362,8 @@ export function createOfferOperationStore(options: {
   }
 
   async function clearAccountState() {
+    earlyFacts.clear();
+    earlyReviewId = undefined;
     await hydrate();
     const active = snapshot.active;
     snapshot = { active: null, history: {} };
@@ -347,6 +384,7 @@ export function createOfferOperationStore(options: {
     beginEnrollment,
     resolveQueuedSave,
     markReady,
+    addReviewFacts,
     cancel,
     finishReview,
     clearAccountState,

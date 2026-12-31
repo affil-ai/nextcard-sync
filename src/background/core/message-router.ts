@@ -4,6 +4,8 @@ import { canSkipTravelStep } from "../../lib/travel-sync";
 import { WELCOME_PAGE_PATH } from "../../lib/welcome";
 import { readOfferSelection, readReviewOffers } from "../../lib/offer-selection";
 import { getCachedAmexOfferIds } from "../../lib/sync-offers-to-nextcard";
+import { validSmartSelection } from "../../lib/smart-offers";
+import { readDiscoveryChoice, type SignInOffers } from "../sign-in-offers";
 import type {
   ExtensionProfile,
   NextCardAuth,
@@ -78,10 +80,11 @@ async function executeAmexEnrollmentRequest(
   cardId: string,
   offerId: string,
   locale: string,
+  documentId?: string,
 ): Promise<AmexEnrollmentResult> {
   try {
     const injected = await withTimeout(chrome.scripting.executeScript({
-      target: { tabId },
+      target: documentId ? { tabId, documentIds: [documentId] } : { tabId },
       world: "MAIN",
       func: async (
         enrollmentEndpoint: AmexEnrollmentEndpoint,
@@ -301,6 +304,7 @@ export function createMessageRouter(options: {
   cancelBofaPageOverlay?: (tabId: number, operationId: string) => Promise<boolean>;
   offerOperations: OfferOperationStore;
   offerCoordinator: OfferOperationCoordinator;
+  signInOffers?: SignInOffers;
   startLegacyOfferOperation?: (
     issuer: OfferIssuer,
   ) => Promise<
@@ -324,6 +328,7 @@ export function createMessageRouter(options: {
 }) {
   const amexEnrollmentFallbackRuns = new Map<string, AmexPrimaryFallbackState>();
   const pendingDetectedSaves = new Map<string, number>();
+  const startingEnrollments = new Set<string>();
 
   async function saveDetectedForRun(
     issuer: "chase" | "amex" | "citi" | "capitalone",
@@ -559,6 +564,7 @@ export function createMessageRouter(options: {
 
       // The welcome tab addresses its own sidebar. Do not win the reply race.
       case "IS_SETUP_PANEL_OPEN":
+      case "SKIP_SETUP_PIN":
       case "SETUP_PIN_CUE":
         return false;
 
@@ -679,6 +685,20 @@ export function createMessageRouter(options: {
         return true;
       }
 
+      case "GET_OFFER_DISCOVERY":
+      case "SET_OFFER_DISCOVERY":
+      case "OFFER_LOGIN_EPOCH":
+      case "OFFER_LOGIN_BOUNDARY":
+      case "OFFER_SIGN_IN":
+      case "REVIEW_SIGN_IN_OFFERS":
+      case "DISMISS_SIGN_IN_OFFERS": {
+        const result = options.signInOffers?.handle(message, sender, async issuer => {
+          if (options.canWriteOffers && !await options.canWriteOffers()) return;
+          return options.offerCoordinator.startCheck(issuer);
+        });
+        void Promise.resolve(result).then(value => sendResponse(value ?? null)).catch(() => sendResponse(null));
+        return true;
+      }
       case "START_OFFER_CHECK": {
         if (!isOfferIssuer(message.issuer)) {
           sendResponse({ ok: false, error: "unsupported_issuer" });
@@ -690,7 +710,12 @@ export function createMessageRouter(options: {
             sendResponse({ ok: false, error: "member_offer_writes_disabled" });
             return;
           }
-          sendResponse(await options.offerCoordinator.startCheck(issuer));
+          const choice = message.discovery == null ? undefined : readDiscoveryChoice(message.discovery);
+          if (choice && (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("src/popup/popup.html"))) {
+            sendResponse({ ok: false, error: "invalid_offer_source" });
+            return;
+          }
+          sendResponse(await options.offerCoordinator.startCheck(issuer, choice));
         })();
         return true;
       }
@@ -794,6 +819,36 @@ export function createMessageRouter(options: {
         return true;
       }
 
+      case "AMEX_OFFERS_PLAN_SUBMIT": {
+        const { runId, reviewId, cardId, offerId } = message;
+        const tabId = sender.tab?.id;
+        if (sender.id !== chrome.runtime.id || sender.frameId !== 0 || tabId == null
+          || sender.origin !== "https://global.americanexpress.com" || !sender.documentId
+          || typeof runId !== "string" || typeof reviewId !== "string"
+          || typeof cardId !== "string" || typeof offerId !== "string") {
+          sendResponse("stop");
+          return false;
+        }
+        const documentId = sender.documentId;
+        void (async () => {
+          if (!await options.offerCoordinator.consumeAssignment(runId, reviewId, tabId, cardId, offerId)) return "stop";
+          const result = await executeAmexEnrollmentRequest(tabId, "card_account", cardId, offerId, "en-US", documentId);
+          if (result.failureReason === "rate_limited" || result.status === 401 || result.status === 403) return "stop";
+          return result.result;
+        })().then(sendResponse).catch(() => sendResponse("stop"));
+        return true;
+      }
+      case "AMEX_OFFERS_PLAN_CURRENT": {
+        if (sender.id !== chrome.runtime.id || sender.frameId !== 0
+          || sender.origin !== "https://global.americanexpress.com" || sender.tab?.id == null
+          || typeof message.runId !== "string" || typeof message.reviewId !== "string") {
+          sendResponse(false);
+          return false;
+        }
+        void options.offerCoordinator.planIsCurrent(message.runId, message.reviewId, sender.tab.id)
+          .then(sendResponse).catch(() => sendResponse(false));
+        return true;
+      }
       case "START_OFFER_ENROLLMENT": {
         const runId = typeof message.runId === "string" ? message.runId : "";
         if (!runId) {
@@ -811,7 +866,24 @@ export function createMessageRouter(options: {
           : null;
         const addMatchingOffersAcrossCards =
           message.addMatchingOffersAcrossCards === true;
+        const smartReviewId = message.smartReviewId;
+        const selection = readOfferSelection(message.selectedOfferIdsByCard);
+        if (startingEnrollments.has(runId)) {
+          sendResponse({ ok: false, error: "already_starting" });
+          return false;
+        }
+        startingEnrollments.add(runId);
         void (async () => {
+          if (smartReviewId !== undefined) {
+            const active = await options.offerOperations.getActiveRun("amex", runId);
+            if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("src/popup/popup.html")
+              || !active || active.phase !== "ready_to_add" || typeof smartReviewId !== "string"
+              || !smartReviewId || active.reviewId !== smartReviewId || addMatchingOffersAcrossCards
+              || !selection || !validSmartSelection(active.cards, selection, total)) {
+              sendResponse({ ok: false, error: "invalid_offer_selection" });
+              return;
+            }
+          }
           if (options.canWriteOffers && !await options.canWriteOffers()) {
             sendResponse({ ok: false, error: "member_offer_writes_disabled" });
             return;
@@ -851,7 +923,8 @@ export function createMessageRouter(options: {
             {
               addMatchingOffersAcrossCards,
               maxOffers: reservation.granted,
-              selectedOfferIdsByCard: readOfferSelection(message.selectedOfferIdsByCard),
+              selectedOfferIdsByCard: selection,
+              ...(typeof smartReviewId === "string" ? { smartReviewId } : {}),
             },
           );
           if (!result.ok) {
@@ -862,7 +935,8 @@ export function createMessageRouter(options: {
             granted: reservation.granted,
             requested,
           });
-        })();
+        })().catch(() => sendResponse({ ok: false, error: "offer_run_unavailable" }))
+          .finally(() => startingEnrollments.delete(runId));
         return true;
       }
 
@@ -1504,12 +1578,18 @@ export function createMessageRouter(options: {
             sendResponse({ ok: false });
             return;
           }
-          const copy = new Map(offers.map((offer) => [offer.id, offer]));
-          await options.offerOperations.patchActiveRun("amex", runId, {
-            cards: active.cards.map((card) => card.key === cardId ? {
+          const copy = new Map(offers.map(offer => [offer.id, offer]));
+          await options.offerOperations.patch(runId, current => {
+            if (current.phase !== "ready_to_add" || current.reviewId !== message.reviewId) return null;
+            return { cards: current.cards.map(card => card.key === cardId ? {
               ...card,
-              offers: card.offers?.map((offer) => copy.get(offer.id) ?? offer),
-            } : card),
+              offers: card.offers?.map(offer => {
+                const update = copy.get(offer.id);
+                return update && update.name === offer.name && update.value === offer.value
+                  ? { ...offer, details: update.details ?? offer.details, terms: update.terms ?? offer.terms }
+                  : offer;
+              }),
+            } : card) };
           });
           sendResponse({ ok: true });
         })().catch(() => sendResponse({ ok: false }));
@@ -1996,29 +2076,13 @@ export function createMessageRouter(options: {
 
       // ── Detected Offers (all providers) ───────────────
       case "CHASE_OFFERS_DETECTED":
-        if (
-          typeof message.runId === "string"
-          && Array.isArray(message.detectedOffers)
-          && message.detectedOffers.length > 0
-        ) {
-          void saveDetectedForRun("chase", message.runId, message)
-            .then((saveStatus) => sendResponse({ ok: saveStatus !== "failed", saveStatus }));
-          return true;
-        }
-        if (Array.isArray(message.detectedOffers) && message.detectedOffers.length > 0) {
-          sendResponse({ ok: false, error: "missing_run_id" });
-          return true;
-        }
-        sendResponse({ ok: true });
-        return true;
-
       case "AMEX_OFFERS_DETECTED":
         if (
           typeof message.runId === "string"
           && Array.isArray(message.detectedOffers) &&
           (message.detectedOffers.length > 0 || message.snapshotComplete === true)
         ) {
-          void saveDetectedForRun("amex", message.runId, message)
+          void saveDetectedForRun(message.type === "CHASE_OFFERS_DETECTED" ? "chase" : "amex", message.runId, message)
             .then((saveStatus) => sendResponse({ ok: saveStatus !== "failed", saveStatus }));
           return true;
         }
